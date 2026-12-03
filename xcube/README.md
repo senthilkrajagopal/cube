@@ -1948,7 +1948,7 @@ none were known yet):
 | 404 | `unknown_connection`, `unknown_overlay` | |
 | 409 | `run_in_progress` | A run of this `runId` runs |
 | 422 | `timeout`, `cancelled` | Stopped |
-| 422 | `query_failed` | The database's message. DuckDB refusing a file or URL outside the source adds `reason: "outside_source"` |
+| 422 | `query_failed` | The database's message. DuckDB refusing a file or URL outside the source adds `reason: "outside_source"`; a write the read-only transaction refused (a function's or a procedure's), `reason: "read_only_violation"`: PostgreSQL's and Redshift's SQLSTATE 25006, MySQL's error 1792, Oracle's ORA-01456 |
 | 502 | `connect_failed` | |
 | 503 | `busy` | `Retry-After` |
 | 503 | `driver_unavailable` | A JDBC type whose vendor jar isn't mounted here; the message names the type and directory. No `Retry-After` |
@@ -2122,8 +2122,10 @@ streams a table (`src/sql/procedures.ts`):
   names each type as the export route does on that database.
 - **It is a SQL run,** as an export: a connection of its own, the
   database's read-only transaction where it has one (PostgreSQL, MySQL,
-  Oracle; SQL Server's rolled back), so a routine that writes fails (`422
-  query_failed`, or the last line's error once the columns are sent). An
+  Oracle), so a routine that writes fails: `422 query_failed` with `reason:
+  "read_only_violation"`, or the last line's error, with that reason, once
+  the columns are sent. SQL Server has no read-only transaction: a routine
+  that writes runs, and what it wrote is rolled back with the run. An
   Oracle autonomous transaction, and what a routine reaches beyond its
   database, only the connection's grants stop: its login should hold
   EXECUTE on the allowed routines alone. It counts among the instance's runs

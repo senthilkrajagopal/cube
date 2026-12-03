@@ -1597,13 +1597,26 @@ export function openSession(
 
 /**
  * Why a statement failed on the database, where the client can word it:
- * `outside_source`, DuckDB refusing a file or URL beyond its source.
+ * - `outside_source`, DuckDB refusing a file or URL beyond its source;
+ * - `read_only_violation`, a write (a procedure's, a function's) the run's
+ *   read-only transaction refused: PostgreSQL's and Redshift's SQLSTATE 25006,
+ *   MySQL's error 1792, Oracle's ORA-01456. SQL Server has no read-only
+ *   transaction: a write there succeeds, and is rolled back with the run.
  */
 export function queryFailedReason(dialect: SessionDialect, e: any): string | null {
-  if (dialect === 'duckdb' && /^Permission Error: Cannot access file .* file system operations are disabled by configuration/s.test(String(e?.message ?? ''))) {
+  const message = String(e?.message ?? '');
+  if (dialect === 'duckdb' && /^Permission Error: Cannot access file .* file system operations are disabled by configuration/s.test(message)) {
     return 'outside_source';
   }
-  return null;
+  let readOnly = false;
+  if (dialect === 'postgres' || dialect === 'redshift') {
+    readOnly = String(e?.code ?? '') === '25006';
+  } else if (dialect === 'mysql') {
+    readOnly = e?.errno === 1792 || e?.code === 'ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION';
+  } else if (dialect === 'oracle') {
+    readOnly = /\bORA-01456\b/.test(message);
+  }
+  return readOnly ? 'read_only_violation' : null;
 }
 
 /** How much sooner than its timeout a statement's cancel may come and still be the timeout's (Redshift's). */

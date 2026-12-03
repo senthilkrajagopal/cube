@@ -1043,7 +1043,7 @@ export function initAdminRoutes(
         ...(e.databaseMessage ? { databaseMessage: e.databaseMessage } : {}),
       });
       if (out) {
-        last({ error: { code: e.code, message: e.message, rows: rows.count } });
+        last({ error: { code: e.code, message: e.message, rows: rows.count, ...(e.reason ? { reason: e.reason } : {}) } });
         return;
       }
       finished = true;

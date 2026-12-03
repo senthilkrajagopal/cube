@@ -1,3 +1,4 @@
+import { queryFailedReason } from '../../src/sql/runner';
 import {
   allowedParts, checkProcedureList, planMssql, planMysql, planOracle, planPostgres, planTdv, procedureParts, ProcedureError, redactedCall,
   type MssqlParameter, type MysqlParameter, type OracleArgument, type PgRoutine, type ProcedureCall,
@@ -263,5 +264,17 @@ describe('TDV: a procedure in a FROM, its arguments in the order given', () => {
       sql: 'SELECT * FROM "shared"."sales"."orders"(?, CAST(? AS DECIMAL(38, 0)), NULL)',
       binds: [{ id: '1', type: 'text', value: 'EU' }, { id: '2', type: 'number', value: '12' }],
     });
+  });
+});
+
+describe('a write the read-only transaction refused has its own reason', () => {
+  test('by each database\'s own code, not its words', () => {
+    expect(queryFailedReason('postgres', { code: '25006', message: 'cannot execute INSERT in a read-only transaction' })).toBe('read_only_violation');
+    expect(queryFailedReason('redshift', { code: '25006' })).toBe('read_only_violation');
+    expect(queryFailedReason('mysql', { errno: 1792, code: 'ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION' })).toBe('read_only_violation');
+    expect(queryFailedReason('oracle', { message: 'ORA-01456: may not perform insert/delete/update operation inside a READ ONLY transaction' }))
+      .toBe('read_only_violation');
+    expect(queryFailedReason('postgres', { code: '42P01', message: 'relation does not exist in a read-only transaction' })).toBeNull();
+    expect(queryFailedReason('mssql', { message: 'read-only' })).toBeNull();
   });
 });

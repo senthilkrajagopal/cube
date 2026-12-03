@@ -172,7 +172,7 @@ describeWithDatabase('procedure runs: a routine the connection allows, its first
     expect(JSON.stringify(badValue)).not.toContain('EU');
     // Read-only: a function that writes fails, and wrote nothing. Its columns came first: the failure is the last line.
     const writes = await streamed('default', `${warehouse}.writes`);
-    expect(writes[writes.length - 1]).toMatchObject({ error: { code: 'query_failed' } });
+    expect(writes[writes.length - 1]).toMatchObject({ error: { code: 'query_failed', reason: 'read_only_violation' } });
     expect(await sql(`SELECT count(*)::int AS n FROM ${warehouse}.audit`)).toEqual([{ n: 0 }]);
 
     // A list naming no procedure clears it.
@@ -204,6 +204,8 @@ describeWithDatabase('procedure runs: a routine the connection allows, its first
           SELECT 'second' AS other;
           SET p_total = 2;
         END`);
+      await conn.query(`CREATE TABLE ${name}_t (n int)`);
+      await conn.query(`CREATE PROCEDURE ${name}_w() BEGIN INSERT INTO ${name}_t VALUES (1); SELECT 1 AS n; END`);
       const fields = { host, port: Number(port || 3306), database: 'test', ssl: false };
       await admin('put', '/connections/mysql', {
         baseVersion: null,
@@ -212,7 +214,7 @@ describeWithDatabase('procedure runs: a routine the connection allows, its first
         authMethod: 'password',
         fields: { ...fields, user: 'root' },
         sealed: { password: seal('test', fields, 'mysql') },
-        procedures: [`test.${name}`],
+        procedures: [`test.${name}`, `test.${name}_w`],
       }).expect(200);
       const lines = await streamed('mysql', `test.${name}`, [
         { name: 'p_region', type: 'text', value: 'EU' }, { name: 'p_since', type: 'date', value: '2024-01-02' },
@@ -222,7 +224,11 @@ describeWithDatabase('procedure runs: a routine the connection allows, its first
       expect(lines[lines.length - 1]).toEqual({ end: expect.objectContaining({ rows: 2, ignoredResultSets: 1 }) });
       expect(JSON.parse((await call('mysql', `test.${name}`, [{ name: 'p_region', type: 'text', value: 'EU' }]).expect(400)).body))
         .toMatchObject({ code: 'invalid_arguments', reason: 'missing_value' });
+      // A write the read-only transaction refuses: its own reason.
+      expect(JSON.parse((await call('mysql', `test.${name}_w`).expect(422)).body)).toMatchObject({ code: 'query_failed', reason: 'read_only_violation' });
     } finally {
+      await conn.query(`DROP PROCEDURE IF EXISTS ${name}_w`).catch(() => undefined);
+      await conn.query(`DROP TABLE IF EXISTS ${name}_t`).catch(() => undefined);
       await conn.query(`DROP PROCEDURE IF EXISTS ${name}`).catch(() => undefined);
       await conn.end();
     }
@@ -238,7 +244,7 @@ describeWithDatabase('procedure runs: a routine the connection allows, its first
       authMethod: 'sql-login',
       fields: { ...fields, user: 'sa' },
       sealed: { password: seal('Xcube-test-Pass1', fields, 'mssql') },
-      procedures: [`dbo.proc_${suffix}`, `dbo.tvf_${suffix}`, `dbo.scalar_${suffix}`],
+      procedures: [`dbo.proc_${suffix}`, `dbo.tvf_${suffix}`, `dbo.scalar_${suffix}`, `dbo.writes_${suffix}`],
     }).expect(200);
     // eslint-disable-next-line global-require
     const mssql = require('mssql');
@@ -255,6 +261,8 @@ describeWithDatabase('procedure runs: a routine the connection allows, its first
         END`);
       await pool.request().batch(`CREATE FUNCTION dbo.tvf_${suffix}(@a int, @b nvarchar(8) = N'dflt') RETURNS TABLE AS RETURN (SELECT @a + 1 AS a, @b AS b)`);
       await pool.request().batch(`CREATE FUNCTION dbo.scalar_${suffix}(@a int) RETURNS int AS BEGIN RETURN @a END`);
+      await pool.request().batch(`CREATE TABLE dbo.written_${suffix} (n int)`);
+      await pool.request().batch(`CREATE PROCEDURE dbo.writes_${suffix} AS BEGIN SET NOCOUNT ON; INSERT INTO dbo.written_${suffix} VALUES (1); SELECT 1 AS n; END`);
 
       const lines = await streamed('mssql', `dbo.proc_${suffix}`, [
         { name: '@region', type: 'text', value: 'EU' },
@@ -267,8 +275,13 @@ describeWithDatabase('procedure runs: a routine the connection allows, its first
       expect((await streamed('mssql', `dbo.tvf_${suffix}`, [{ name: 'a', type: 'number', value: '1' }])).slice(1, -1)).toEqual([['2', 'dflt']]);
       expect(JSON.parse((await call('mssql', `dbo.scalar_${suffix}`, [{ name: 'a', type: 'number', value: '1' }]).expect(400)).body))
         .toMatchObject({ code: 'procedure_unsupported', reason: 'no_result_set' });
+      // No read-only transaction on SQL Server: the write succeeds, and is rolled back with the run.
+      expect((await streamed('mssql', `dbo.writes_${suffix}`)).slice(1, -1)).toEqual([['1']]);
+      expect(Number((await pool.request().query(`SELECT COUNT(*) AS n FROM dbo.written_${suffix}`)).recordset[0].n)).toBe(0);
     } finally {
-      for (const drop of [`PROCEDURE dbo.proc_${suffix}`, `FUNCTION dbo.tvf_${suffix}`, `FUNCTION dbo.scalar_${suffix}`]) {
+      for (const drop of [
+        `PROCEDURE dbo.proc_${suffix}`, `FUNCTION dbo.tvf_${suffix}`, `FUNCTION dbo.scalar_${suffix}`, `PROCEDURE dbo.writes_${suffix}`, `TABLE dbo.written_${suffix}`,
+      ]) {
         await pool.request().batch(`DROP ${drop}`).catch(() => undefined);
       }
       await pool.close();
@@ -319,7 +332,7 @@ describeWithDatabase('procedure runs: a routine the connection allows, its first
       expect((await streamed('oracle', `XCUBE.${tag}_F`, [{ name: 'P_ON', type: 'date', value: '2024-02-29' }])).slice(1, -1)).toEqual([['2024-02-29']]);
       expect((await streamed('oracle', `XCUBE.${tag}_I`)).slice(1, -1)).toEqual([['implicit']]);
       // Read-only: a procedure that writes fails.
-      expect(JSON.parse((await call('oracle', `XCUBE.${tag}_W`).expect(422)).body)).toMatchObject({ code: 'query_failed' });
+      expect(JSON.parse((await call('oracle', `XCUBE.${tag}_W`).expect(422)).body)).toMatchObject({ code: 'query_failed', reason: 'read_only_violation' });
       expect(JSON.parse((await call('oracle', `XCUBE.${tag}_P`, [{ name: 'P_ROWS', type: 'text', value: 'x' }]).expect(400)).body))
         .toMatchObject({ code: 'invalid_arguments' });
     } finally {
