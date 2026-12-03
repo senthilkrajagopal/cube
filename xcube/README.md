@@ -97,6 +97,8 @@ In both modes:
     data source named `<folderId>__<name>`), xcube refuses to start with
     *drop the schema and seed it again*, and applies nothing. An xcube before
     14 refuses to start on a schema at 14.
+  - **Schema version 15** adds each connection's allowed `procedures`. It is
+    additive: an xcube at 14 runs on it, and calls no procedures.
 - **Following.** Every process (API instances and the refresh worker)
   listens for `NOTIFY xcube_revision`, re-reads on each reconnect, and polls
   as a backstop. It compiles a new revision before switching to it; until
@@ -1769,7 +1771,8 @@ Stores a model's data source:
 { "baseVersion": null, "folderId": "froot", "driver": "postgres", "authMethod": "password",
   "fields": { "host": "db", "port": 5432, "database": "sales", "user": "cube" },
   "sealed": { "password": { "v": 1, "kid": "…", "enc": "…", "ct": "…" } },
-  "revisions": { "password": "<the client's revision id>" } }
+  "revisions": { "password": "<the client's revision id>" },
+  "procedures": ["SALES.GET_ORDERS"] }
 ```
 
 - **`{name}`** is the data source's name, one per model in any case, which
@@ -1786,6 +1789,13 @@ Stores a model's data source:
 
 - **`fields`** are the form's values, secrets excepted, exactly as the
   browser sealed with them.
+- **`procedures`** (optional; none when left out, as every field of a `PUT`)
+  are the routines a procedure run may call on it, each by its exact name:
+  `schema.name`, or `catalog.schema.name` where the database takes one (TDV
+  takes a longer path), each part 1 to 128 characters with no quote,
+  bracket, backslash or control character. At most 10,000. It is the
+  allow-list `POST …/connections/{name}/procedure` checks, so it belongs to
+  whoever may edit the data source, never to a run.
 - **Checks.** It is taken only when its fields are the driver's and auth
   method's, every required one is there, and every secret opens for its
   target. Nothing connects: that is the test route's job.
@@ -2031,6 +2041,68 @@ columns?, timeoutMs? }` (`src/sql/export.ts`).
   to a connection name that is valid but not there (`xcube_probe`) is
   `404 unknown_connection` here, and `400 bad_request` (its body invalid)
   on an image without it; nothing runs either way.
+
+#### `POST …/connections/{name}/procedure`
+
+Streams the first result set of a stored procedure, or of a function that
+returns rows, on a stored connection, as NDJSON exactly as the export route
+streams a table (`src/sql/procedures.ts`):
+
+```json
+{ "runId": "<uuid>", "procedure": "SALES.GET_ORDERS",
+  "arguments": [{ "name": "P_REGION", "type": "text", "value": "EU" }, { "name": "P_YEAR", "type": "longinteger", "value": "2024" }],
+  "timeoutMs": 1800000 }
+```
+
+- **Only what the connection allows.** `procedure` must be one of the
+  connection's `procedures`, exactly as listed: else `403
+  procedure_not_allowed`. No SQL text of the client's runs: xcube reads the
+  routine's arguments from the database's catalogue (their order, their
+  modes, which one is the result's cursor), writes the call itself, and binds
+  each value. Names and values are never logged; a failure's `redactedSql` is
+  `CALL <procedure>(?, …)` and its `statement` is `call`.
+- **`arguments`** (at most 1,000) are matched to the routine's by name, in
+  any case, without SQL Server's `@`; a Postgres argument without a name is
+  given as `$1`, `$2`… Each `type` is the SQL runner's (`text`, `number`,
+  `date`, `datetime`, `boolean`) or Spotfire's `longinteger` (a whole
+  number's decimal string) and `clob` (text of any length; a CLOB on
+  Oracle). `value: null` passes SQL NULL. An argument the routine doesn't
+  have, a missing one without a default, or a value not of its type is `400
+  invalid_arguments` with its `reason` (`unknown_argument`, `missing_value`,
+  `invalid_value`, `duplicate_argument`, `out_argument`, `cursor_argument`).
+  OUT arguments, and the cursor, are xcube's to bind: they take no value.
+- **Per database:**
+
+  | Database | The routine | Its call |
+  | --- | --- | --- |
+  | Oracle | `SCHEMA.NAME`, a standalone procedure or function (`ALL_PROCEDURES`, `ALL_ARGUMENTS`) | A PL/SQL block, arguments by name; a `SYS_REFCURSOR` OUT (or IN OUT) argument, or a function's REF CURSOR result, read as the result set; else a result returned by `DBMS_SQL.RETURN_RESULT`. Other OUT arguments are bound and dropped |
+  | SQL Server | `[catalog.]schema.name`: a procedure, or a table-valued function (`sys.parameters`) | A procedure as an RPC (`request.execute`), its values as text SQL Server converts to each parameter's type (a `datetime` to 3 digits after the second), OUTPUT parameters bound and dropped; a function as `SELECT * FROM f(…)`, `DEFAULT` for an argument not given |
+  | PostgreSQL | `[catalog.]schema.name`, a function (`pg_proc`) | `SELECT * FROM f(name => value, …)`, each value cast to its declared type, a default left out; a function returning a `refcursor` is called, then its cursor fetched in the run's transaction |
+  | MySQL | `database.name`, a procedure (`information_schema.PARAMETERS`) | `CALL p(…)`, every IN argument given (MySQL has no defaults), an OUT one into a session variable of xcube's |
+  | TDV | its published path | `SELECT * FROM "path"."to"."proc"(…)`, as TDV calls a procedure returning a cursor; arguments in the order given (no catalogue is read) |
+
+  Refused (`400 procedure_unsupported`, with `reason`): any other database
+  (Redshift's procedures answer only through a cursor; `reason: redshift`),
+  an Oracle package's routine (`package_or_catalog`), an overloaded name
+  (`overloaded`), a PostgreSQL procedure (`postgres_procedure`), a VARIADIC or
+  IN OUT argument of another type than a cursor (`variadic_argument`,
+  `in_out_argument`), and a routine that answers no rows: a scalar function,
+  or a call that opened no cursor and selected nothing (`no_result_set`). A
+  routine the catalogue doesn't hold is `404 unknown_procedure`.
+- **Result sets.** The first is streamed; any after it are read to their end
+  (the routine runs to its end) and counted, unread:
+  `{"end":{"rows","durationMs","ignoredResultSets"}}`. Its `columns` line
+  names each type as the export route does on that database.
+- **It is a SQL run,** as an export: a connection of its own, the
+  database's read-only transaction where it has one (PostgreSQL, MySQL,
+  Oracle; SQL Server's rolled back), so a routine that writes fails (`422
+  query_failed`, or the last line's error once the columns are sent). An
+  Oracle autonomous transaction, and what a routine reaches beyond its
+  database, only the connection's grants stop: its login should hold
+  EXECUTE on the allowed routines alone. It counts among the instance's runs
+  (`XCUBE_MAX_SQL_RUNS`), stops at `timeoutMs` (30 minutes by default, at most
+  6 hours), and is cancelled by its `runId` (`POST …/sql/cancel`) or when the
+  client goes away.
 
 #### `POST …/cubestore/sql`
 

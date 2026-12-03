@@ -381,6 +381,16 @@ export const MIGRATIONS: Migration[] = [
       CREATE UNIQUE INDEX connections_name_ci ON ${s}.connections (model, lower(name));
     `,
   },
+  {
+    version: 15,
+    name: 'connection procedures',
+    // Additive: older code reads and writes the columns it names, and calls no procedures.
+    minReader: 14,
+    sql: (s) => `
+      -- The procedures a connection allows a run to call, by their exact names (wechart's X-1).
+      ALTER TABLE ${s}.connections ADD COLUMN procedures jsonb NOT NULL DEFAULT '[]'::jsonb;
+    `,
+  },
 ];
 
 /** The newest schema version this code knows. */

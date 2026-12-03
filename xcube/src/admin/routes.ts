@@ -38,7 +38,10 @@ import { MAX_FILES_RANGE, MODEL_ID, SnapshotError } from '../model/snapshot';
 import { checkDataSourceName } from '../names/items';
 import { PARAMETER_NAME } from '../sql/classify';
 import type { QueueEntry } from '../gateway';
-import { SqlRunError, type SqlFailure } from '../sql/runner';
+import { SqlRunError, type SqlAnswer, type SqlFailure } from '../sql/runner';
+import {
+  MAX_ARGUMENTS, MAX_PROCEDURE_NAME, MAX_PROCEDURES, PROCEDURE_ARGUMENT_TYPES,
+} from '../sql/procedures';
 import {
   EXPORT_MAX_BUFFERED, EXPORT_MAX_TIMEOUT_MS, EXPORT_STALL_MS, EXPORT_TIMEOUT_MS, ExportError, ExportRows, exportFetchFromEnv,
 } from '../sql/export';
@@ -182,6 +185,8 @@ const connectionTestSchema = Joi.object({
 
 const connectionSchema = connectionTestSchema.keys({
   folderId: Joi.string().max(64).required(),
+  // The procedures a run may call on it, by their exact names (checked by `checkProcedureList`).
+  procedures: Joi.array().max(MAX_PROCEDURES).items(Joi.string().max(MAX_PROCEDURE_NAME)).default([]),
   revisions: Joi.object().pattern(Joi.string(), Joi.string().max(128)).default({}),
   // null: create it, never over another; a version: edit or move that version of it (R71 2.5).
   baseVersion: Joi.number().integer().min(1).allow(null)
@@ -262,6 +267,18 @@ const exportSchema = Joi.object({
   .without('sql', ['catalog', 'schema', 'columns'])
   .without('table', ['parameters']);
 
+const procedureSchema = Joi.object({
+  runId: Joi.string().pattern(RUN_ID).required(),
+  procedure: Joi.string().min(1).max(MAX_PROCEDURE_NAME).required(),
+  arguments: Joi.array().max(MAX_ARGUMENTS).items(Joi.object({
+    name: Joi.string().min(1).max(128).required(),
+    type: Joi.string().valid(...PROCEDURE_ARGUMENT_TYPES).required(),
+    value: Joi.alternatives(Joi.string().max(10 * 1024 * 1024), Joi.boolean()).allow(null).required(),
+  })).default([]),
+  timeoutMs: Joi.number().integer().min(1000).max(EXPORT_MAX_TIMEOUT_MS)
+    .default(EXPORT_TIMEOUT_MS),
+});
+
 const sqlCancelSchema = Joi.object({
   runId: Joi.string().pattern(RUN_ID).required(),
 });
@@ -283,6 +300,10 @@ const SQL_STATUS: Record<SqlFailure, number> = {
   connect_failed: 502,
   busy: 503,
   driver_unavailable: 503,
+  procedure_not_allowed: 403,
+  unknown_procedure: 404,
+  procedure_unsupported: 400,
+  invalid_arguments: 400,
 };
 
 const overlaySchema = Joi.object({
@@ -872,15 +893,21 @@ export function initAdminRoutes(
   app.post(`${base}/cubestore/sql`, auth, json, runSql('cubestore-sql', () => ({ cubeStore: true })));
 
   /**
-   * Streams a table of a stored connection, or the rows of a caller's
-   * SELECT (`sql`, its parameters bound), as NDJSON (`sql/export.ts`):
-   * gzipped where the client accepts it. A failure before the first line is
-   * answered as a SQL run's is; one after, as the last line.
+   * Streams rows of a stored connection as NDJSON (`sql/export.ts`), gzipped
+   * where the client accepts it: an export's, or a procedure's. A failure
+   * before the first line is answered as a SQL run's is; one after, as the
+   * last line. `source` names what it streams for the log, never by its SQL
+   * or values; `statement` whether a failure answers what ran (redacted).
    */
-  app.post(`${base}/connections/:name/export`, auth, json, handle('export', async (req, res) => {
+  const streamRows = (
+    route: string,
+    schema: Joi.ObjectSchema,
+    describe: (body: any) => { source: string; statement: boolean },
+    execute: (model: string, name: string, body: any, rows: ExportRows) => Promise<SqlAnswer>,
+  ) => handle(route, async (req, res) => {
     const model = modelOf(req);
     const name = connectionNameOf(req);
-    const body = valid<any>(exportSchema, req.body);
+    const body = valid<any>(schema, req.body);
     await requireModel(model);
     const gzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
     let out: (NodeJS.WritableStream & { writableLength: number }) | null = null;
@@ -943,8 +970,7 @@ export function initAdminRoutes(
       }
     });
     const started = Date.now();
-    // What it exports: a table by its name; a statement never by its SQL or values.
-    const source = body.sql === undefined ? [body.schema, body.table].filter((n) => n !== undefined).join('.') : 'statement';
+    const { source, statement: answersStatement } = describe(body);
     const logged = { model, target: name, runId: body.runId, source };
     const last = (line: object) => {
       finished = true;
@@ -952,9 +978,7 @@ export function initAdminRoutes(
     };
     logger('xcube: export started', logged);
     try {
-      const answer = body.sql === undefined
-        ? await runtime.exportTable(model, name, body, rows)
-        : await runtime.exportStatement(model, name, body, rows);
+      const answer = await execute(model, name, body, rows);
       if (rows.slow) {
         const message = `The client read too slowly: over ${EXPORT_MAX_BUFFERED} bytes waited unsent, or none was taken for ${EXPORT_STALL_MS / 1000} s`;
         logger('xcube: export', { ...logged, outcome: 'client_too_slow', rows: rows.count, durationMs: Date.now() - started, error: message });
@@ -962,8 +986,9 @@ export function initAdminRoutes(
         return;
       }
       rows.finishColumns();
-      logger('xcube: export', { ...logged, outcome: 'ok', rows: rows.count, durationMs: answer.durationMs });
-      last({ end: { rows: rows.count, durationMs: answer.durationMs } });
+      const ignored = answer.ignoredResultSets === undefined ? {} : { ignoredResultSets: answer.ignoredResultSets };
+      logger('xcube: export', { ...logged, outcome: 'ok', rows: rows.count, durationMs: answer.durationMs, ...ignored });
+      last({ end: { rows: rows.count, durationMs: answer.durationMs, ...ignored } });
     } catch (e) {
       if (e instanceof ExportError && !out) {
         throw new AdminError(400, e.code, e.message);
@@ -998,15 +1023,36 @@ export function initAdminRoutes(
         error: e.message,
         code: e.code,
         ...(e.reason ? { reason: e.reason } : {}),
-        // A statement's export: what its SQL run would say of it, its values never among it.
-        ...(body.sql === undefined ? {} : {
+        // A statement's export, or a procedure's: what its SQL run would say of it, its values never among it.
+        ...(!answersStatement ? {} : {
           ...(e.refused ? { refused: e.refused } : {}),
           statement: e.statement,
           redactedSql: e.redactedSql,
         }),
       });
     }
-  }));
+  });
+
+  // A table of a stored connection, or the rows of a caller's SELECT (`sql`, its parameters bound).
+  app.post(`${base}/connections/:name/export`, auth, json, streamRows(
+    'export',
+    exportSchema,
+    // A table by its name; a statement never by its SQL or values.
+    (body) => (body.sql === undefined
+      ? { source: [body.schema, body.table].filter((n) => n !== undefined).join('.'), statement: false }
+      : { source: 'statement', statement: true }),
+    (model, name, body, rows) => (body.sql === undefined
+      ? runtime.exportTable(model, name, body, rows)
+      : runtime.exportStatement(model, name, body, rows)),
+  ));
+
+  // The first result set of a procedure the connection allows, its arguments bound (`sql/procedures.ts`).
+  app.post(`${base}/connections/:name/procedure`, auth, json, streamRows(
+    'procedure',
+    procedureSchema,
+    (body) => ({ source: `procedure ${body.procedure}`, statement: true }),
+    (model, name, body, rows) => runtime.exportProcedure(model, name, body, rows),
+  ));
 
   app.get(`${base}/sql/runs/:runId`, auth, handle('sql-run', async (req, res) => {
     const model = modelOf(req);

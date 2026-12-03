@@ -42,7 +42,10 @@ import { CalculationError, planCalculations, type CalcPlan } from '../calcs/requ
 import { SqlRunError, type SessionDialect, type SqlAnswer } from '../sql/runner';
 import { EXPORT_ROWS, exportStatement, type ExportRows } from '../sql/export';
 import type { SqlParameter } from '../sql/parameters';
-import { SqlRuns, type SqlRunRequest, type SqlTarget } from '../sql/runs';
+import { procedureFailure, SqlRuns, type SqlRunRequest, type SqlTarget } from '../sql/runs';
+import {
+  allowedParts, checkProcedureList, PROCEDURE_DIALECTS, ProcedureError, type ProcedureCall,
+} from '../sql/procedures';
 import { createListenClient, createPool, type Logger } from '../store/db';
 import { PgOpsStore, type RefreshTick } from '../store/ops';
 import { migrate } from '../store/migrate';
@@ -1937,12 +1940,18 @@ export class XcubeRuntime {
   public async putConnection(
     model: string,
     name: string,
-    body: ConnectionInput & { folderId: string; revisions?: Record<string, string>; baseVersion: number | null },
+    body: ConnectionInput & { folderId: string; revisions?: Record<string, string>; procedures?: string[]; baseVersion: number | null },
   ) {
     const store = this.requireStore();
     const problem = checkDataSourceName(name);
     if (problem) {
       throw new ConnectionError(problem);
+    }
+    let procedures: string[];
+    try {
+      procedures = checkProcedureList(body.procedures);
+    } catch (e) {
+      throw e instanceof ProcedureError ? new ConnectionError(e.message) : e;
     }
     XcubeRuntime.checkDefault(name, body.folderId);
     const { driver, fields } = this.connections.check(body);
@@ -1957,6 +1966,7 @@ export class XcubeRuntime {
       fields: fields as Record<string, string | number | boolean | null>,
       sealed: body.sealed ?? {},
       revisions: body.revisions ?? {},
+      procedures,
     }, async (connections) => {
       const folders = await store.folders(model);
       if (body.folderId !== ROOT && !folders.some((f) => f.id === body.folderId)) {
@@ -1996,6 +2006,7 @@ export class XcubeRuntime {
       fields: c.fields,
       secrets: Object.keys(c.sealed).sort(),
       revisions: c.revisions,
+      procedures: c.procedures,
       version: c.version,
       updatedAt: c.updatedAt.toISOString(),
     };
@@ -2122,6 +2133,38 @@ export class XcubeRuntime {
       maxBytes: Number.MAX_SAFE_INTEGER,
     };
     return this.sqlRuns.run(model, await this.sqlTargetOf(model, { connection }, run), run, rows);
+  }
+
+  /**
+   * Streams the first result set of a procedure the connection allows
+   * (`sql/procedures.ts`), as an export streams a table: a SQL run of a call
+   * xcube writes from the database's catalogue, its values bound.
+   */
+  public async exportProcedure(
+    model: string,
+    connection: string,
+    request: { runId: string; timeoutMs: number } & ProcedureCall,
+    rows: ExportRows,
+  ): Promise<SqlAnswer> {
+    const call: ProcedureCall = { procedure: request.procedure, arguments: request.arguments };
+    const run: SqlRunRequest = {
+      runId: request.runId, sql: '', timeoutMs: request.timeoutMs, maxRows: EXPORT_ROWS, maxBytes: Number.MAX_SAFE_INTEGER,
+    };
+    const target = await this.sqlTargetOf(model, { connection }, run);
+    try {
+      if (!PROCEDURE_DIALECTS.has(target.dialect)) {
+        throw new ProcedureError(
+          'procedure_unsupported',
+          `xcube calls procedures on Oracle, SQL Server, PostgreSQL, MySQL and TDV; connection "${connection}" is ${target.dialect}`,
+          target.dialect,
+        );
+      }
+      const stored = (await this.requireStore().connections(model)).find((c) => c.name === connection);
+      run.call = { call, parts: allowedParts(call, stored?.procedures ?? []) };
+    } catch (e) {
+      throw e instanceof ProcedureError ? procedureFailure(e, call) : e;
+    }
+    return this.sqlRuns.run(model, target, run, rows);
   }
 
   /**

@@ -24,6 +24,11 @@ import { JdbcError, type JdbcDriver, type JdbcStatement } from '../connections/j
 import { trinoError } from '../connections/trino';
 import type { Refused, StatementKind } from './classify';
 import type { SqlBind } from './parameters';
+import {
+  MSSQL_CATALOGUE, MYSQL_CATALOGUE, ORACLE_ARGUMENTS, ORACLE_KIND, PG_CATALOGUE, ProcedureError,
+  mssqlName, mysqlName, oracleName, pgName, planMssql, planMysql, planOracle, planPostgres, planTdv,
+  type ProcedureCall,
+} from './procedures';
 
 export interface SqlColumn {
   name: string;
@@ -49,14 +54,18 @@ export interface SqlRows {
 
 export interface SqlAnswer extends SqlRows {
   durationMs: number;
-  statement: StatementKind;
+  /** What ran: a statement's kind, or a procedure's `call`. */
+  statement: StatementKind | 'call';
   redactedSql: string;
+  /** A procedure's call: the result sets it answered beyond the first, unread. */
+  ignoredResultSets?: number;
 }
 
 /** How a run failed: refused, stopped, or failed on the database. */
 export type SqlFailure = 'not_read_only' | 'several_statements' | 'timeout' | 'cancelled' | 'connect_failed' | 'query_failed'
   | 'unknown_connection' | 'unknown_overlay' | 'run_in_progress' | 'busy' | 'invalid_parameters' | 'parameters_unsupported'
-  | 'cap_unsupported' | 'not_select' | 'driver_unavailable';
+  | 'cap_unsupported' | 'not_select' | 'driver_unavailable'
+  | 'procedure_not_allowed' | 'unknown_procedure' | 'procedure_unsupported' | 'invalid_arguments';
 
 export class SqlRunError extends Error {
   public constructor(
@@ -184,6 +193,12 @@ export class RowCollector {
 /** A run's connection: the statement run on it, with its binds, stopped on the database, and let go. */
 export interface SqlSession {
   run(sql: string, rows: RowCollector, binds?: SqlBind[]): Promise<void>;
+  /**
+   * A procedure's call (`procedures.ts`): the routine read from the
+   * database's catalogue, called with its values bound, and its first result
+   * set read as `run` reads rows. Absent where the database takes none.
+   */
+  call?(call: ProcedureCall, parts: string[], rows: RowCollector): Promise<CallOutcome>;
   /** Why this connection can't bind these values, if it can't (an Oracle before 23ai, a Boolean). */
   unbindable?(binds: SqlBind[]): string | null;
   /** Stops the statement on the database, as far as it can; never throws. */
@@ -195,6 +210,18 @@ export interface SqlSession {
   /** Rolls back, and lets the connection go; never throws. */
   close(): Promise<void>;
 }
+
+/** What a procedure's call read beyond its first result set: the result sets it left unread. */
+export interface CallOutcome {
+  ignoredResultSets: number;
+}
+
+/** A call that answered no result set (no cursor opened, no SELECT run). */
+const noResultSet = (call: ProcedureCall) => new ProcedureError(
+  'procedure_unsupported',
+  `"${call.procedure}" answered no result set: it opened no cursor and selected nothing`,
+  'no_result_set',
+);
 
 /** Refuses a statement a database's own check found not to be one read (BigQuery's dry run, Cube Store's plan). */
 export type Refuse = (message: string, statement: string, reason?: string) => never;
@@ -289,6 +316,39 @@ async function pgSession(driver: any, dialect: 'postgres' | 'redshift', caps: Sq
         await quietly(() => cursor.close());
       }
     },
+    async call(this: SqlSession, call: ProcedureCall, parts: string[], rows: RowCollector) {
+      if (dialect !== 'postgres') {
+        throw new ProcedureError('procedure_unsupported', 'Redshift\'s procedures answer rows only through a cursor xcube doesn\'t read yet', 'redshift');
+      }
+      const { catalog, schema, name } = pgName(parts);
+      const { rows: found } = await client.query(PG_CATALOGUE, [schema, name, catalog]);
+      const plan = planPostgres(call, parts, found);
+      if (!plan.refcursor) {
+        await this.run(plan.sql, rows, plan.binds);
+        return { ignoredResultSets: 0 };
+      }
+      // A function returning a refcursor: its name, then its rows a batch at a time, in this transaction.
+      const opened = await client.query({ text: plan.sql, values: plan.binds.map((b) => b.value), rowMode: 'array' });
+      const cursorName = opened.rows?.[0]?.[0];
+      if (typeof cursorName !== 'string') {
+        throw noResultSet(call);
+      }
+      const quoted = `"${cursorName.replace(/"/g, '""')}"`;
+      for (;;) {
+        const batch = batchOf(rows, caps.maxRows);
+        const read = await client.query({ text: `FETCH FORWARD ${batch} FROM ${quoted}`, rowMode: 'array', types: { getTypeParser: driver.getTypeParser } });
+        if (!rows.columns.length && read.fields) {
+          rows.setColumns(read.fields.map((f: any) => ({
+            name: f.name,
+            type: driver.getPostgresTypeForField?.(f.dataTypeID) ?? `oid ${f.dataTypeID}`,
+          })));
+        }
+        if (!read.rows.every((row: unknown[]) => rows.add(row)) || read.rows.length < batch || !(await rows.ready())) {
+          break;
+        }
+      }
+      return { ignoredResultSets: 0 };
+    },
     async cancel() {
       await quietly(async () => {
         const other = await driver.pool._factory.create();
@@ -365,6 +425,41 @@ async function mysqlSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
         query.on('error', (e: Error) => (open ? reject(e) : resolve()));
         query.on('end', () => resolve());
       });
+    },
+    async call(call, parts, rows) {
+      const { schema, name } = mysqlName(parts);
+      const plan = planMysql(call, parts, await conn.execute(MYSQL_CATALOGUE, [schema, name]));
+      // Each result set the CALL answers starts with its fields; only the first's rows are read.
+      let sets = 0;
+      await new Promise<void>((resolve, reject) => {
+        const options = { sql: plan.sql, rowsAsArray: true, supportBigNumbers: true, bigNumberStrings: true };
+        const query = plan.binds.length
+          ? Object.getPrototypeOf(conn).execute.call(conn, { ...options, values: plan.binds.map((b) => b.value) })
+          : conn.query(options);
+        query.on('fields', (fields: any[]) => {
+          // The CALL's own status at the end comes without fields: no result set.
+          if (!Array.isArray(fields)) {
+            return;
+          }
+          sets += 1;
+          if (sets === 1) {
+            rows.setColumns(fields.map((f) => ({ name: f.name, type: Types[f.columnType ?? f.type] ?? null })));
+          }
+        });
+        query.on('result', (row: unknown) => {
+          // The CALL's own status at the end is no row.
+          if (sets === 1 && Array.isArray(row) && !rows.add(row)) {
+            drop();
+            resolve();
+          }
+        });
+        query.on('error', (e: Error) => (open ? reject(e) : resolve()));
+        query.on('end', () => resolve());
+      });
+      if (!sets) {
+        throw noResultSet(call);
+      }
+      return { ignoredResultSets: sets - 1 };
     },
     async cancel() {
       await quietly(async () => {
@@ -560,6 +655,57 @@ async function mssqlSession(driver: any): Promise<SqlSession> {
         request.query(sql);
       });
     },
+    async call(this: SqlSession, call: ProcedureCall, parts: string[], rows: RowCollector) {
+      const types = mssqlTypes();
+      const { catalog, schema, name } = mssqlName(parts);
+      const lookup = transaction.request();
+      lookup.input('schema', types.NVarChar(128), schema);
+      lookup.input('name', types.NVarChar(128), name);
+      lookup.input('catalog', types.NVarChar(128), catalog);
+      const plan = planMssql(call, parts, (await lookup.query(MSSQL_CATALOGUE)).recordset ?? []);
+      if (plan.kind === 'sql') {
+        await this.run(plan.sql, rows, plan.binds);
+        return { ignoredResultSets: 0 };
+      }
+      // Every result set is read to the end, the first's rows kept: the procedure runs to its end.
+      let sets = 0;
+      await new Promise<void>((resolve, reject) => {
+        let stopped = false;
+        request = transaction.request();
+        request.stream = true;
+        request.arrayRowMode = true;
+        // Text SQL Server converts to each parameter's own type, as a CAST would; a boolean as BIT.
+        for (const input of plan.inputs) {
+          request.input(input.name, input.bit ? types.Bit : types.NVarChar(types.MAX), input.value);
+        }
+        for (const output of plan.outputs) {
+          request.output(output, types.NVarChar(types.MAX));
+        }
+        request.on('recordset', (columns: any) => {
+          sets += 1;
+          if (sets === 1) {
+            const list: any[] = Array.isArray(columns) ? columns : Object.values(columns ?? {});
+            rows.setColumns(list.map((c) => ({ name: c.name, type: c.type?.declaration ?? c.type?.name ?? null })));
+          }
+        });
+        request.on('row', (row: unknown[]) => {
+          if (sets === 1 && !stopped && !rows.add(row)) {
+            stopped = true;
+            request.cancel();
+          }
+        });
+        let failed: Error | null = null;
+        request.on('error', (e: Error) => {
+          failed = stopped ? null : failed ?? e;
+        });
+        request.on('done', () => (failed ? reject(failed) : resolve()));
+        request.execute(plan.procedure);
+      });
+      if (!sets) {
+        throw noResultSet(call);
+      }
+      return { ignoredResultSets: sets - 1 };
+    },
     async cancel() {
       await quietly(() => request?.cancel());
     },
@@ -634,6 +780,61 @@ async function oracleSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
       } finally {
         await quietly(() => set.close());
       }
+    },
+    async call(call, parts, rows) {
+      const { owner, name } = oracleName(parts);
+      const named = { owner, name };
+      const asObjects = { outFormat: db.OUT_FORMAT_OBJECT };
+      const kind = (await conn.execute(ORACLE_KIND, named, asObjects)).rows?.[0]?.OBJECT_TYPE ?? null;
+      const found = kind ? (await conn.execute(ORACLE_ARGUMENTS, named, asObjects)).rows ?? [] : [];
+      const plan = planOracle(call, parts, kind, found);
+      // In PL/SQL a Boolean binds on every version; Spotfire's long text as a CLOB.
+      const typeOf = (b: SqlBind) => {
+        if (b.type === 'boolean') {
+          return db.DB_TYPE_BOOLEAN;
+        }
+        return plan.lobs.has(b.id) ? db.CLOB : db.STRING;
+      };
+      const values: Record<string, unknown> = Object.fromEntries(plan.binds.map((b) => [b.id, { dir: db.BIND_IN, type: typeOf(b), val: b.value }]));
+      plan.cursors.forEach((c) => {
+        values[c] = { dir: db.BIND_OUT, type: db.CURSOR };
+      });
+      plan.outs.forEach((o) => {
+        values[o] = { dir: db.BIND_OUT, type: db.STRING, maxSize: 32767 };
+      });
+      const fetch = Math.max(1, rows.fetchRows(ORACLE_FETCH));
+      const result = await conn.execute(plan.sql, values, {
+        resultSet: true,
+        outFormat: db.OUT_FORMAT_ARRAY,
+        fetchArraySize: fetch,
+        prefetchRows: fetch,
+        fetchTypeHandler: (meta: any) => {
+          if (meta.dbType === db.DB_TYPE_CLOB || meta.dbType === db.DB_TYPE_NCLOB) {
+            return { type: db.STRING };
+          }
+          return meta.dbType === db.DB_TYPE_BLOB ? { type: db.BUFFER } : undefined;
+        },
+      });
+      // The cursors it opened, the result's first, then any it returned implicitly (DBMS_SQL.RETURN_RESULT).
+      const sets: any[] = [...plan.cursors.map((c) => result.outBinds?.[c]).filter(Boolean), ...(result.implicitResults ?? [])];
+      const [set, ...rest] = sets;
+      await Promise.all(rest.map((other) => quietly(() => other.close())));
+      if (!set) {
+        throw noResultSet(call);
+      }
+      rows.setColumns((set.metaData ?? []).map((m: any) => ({ name: m.name, type: m.dbTypeName ?? null })));
+      try {
+        for (;;) {
+          const batch = batchOf(rows, caps.maxRows, ORACLE_FETCH);
+          const read: unknown[][] = await set.getRows(batch);
+          if (!read.every((row) => rows.add(row)) || read.length < batch || !(await rows.ready())) {
+            break;
+          }
+        }
+      } finally {
+        await quietly(() => set.close());
+      }
+      return { ignoredResultSets: rest.length };
     },
     async cancel() {
       await quietly(() => conn.break());
@@ -1145,7 +1346,7 @@ async function jdbcSession(driver: JdbcDriver, caps: SqlCaps, dialect: 'db2' | '
   const seconds = Math.max(1, Math.ceil(caps.timeoutMs / 1000));
   let statement: JdbcStatement | null = null;
   let stopping = false;
-  return {
+  const session: SqlSession = {
     unbindable(binds) {
       return dialect === 'teradata' && binds.some((b) => b.type === 'boolean') ? 'Teradata has no Boolean type to bind one as' : null;
     },
@@ -1171,6 +1372,15 @@ async function jdbcSession(driver: JdbcDriver, caps: SqlCaps, dialect: 'db2' | '
       await quietly(() => driver.release());
     },
   };
+  if (dialect === 'tdv') {
+    // TDV calls a procedure that returns a cursor in a FROM.
+    session.call = async (call, parts, rows) => {
+      const plan = planTdv(call, parts);
+      await session.run(plan.sql, rows, plan.binds);
+      return { ignoredResultSets: 0 };
+    };
+  }
+  return session;
 }
 
 /**

@@ -5,8 +5,10 @@ import {
 import {
   bindParameters, DIALECT_NAMES, UNBOUND_DIALECTS, type SqlBind, type SqlParameter,
 } from './parameters';
+import { ProcedureError, redactedCall, type ProcedureCall } from './procedures';
 import {
-  isTimeout, openSession, queryFailedReason, RowCollector, SqlRunError, type SessionDialect, type SqlAnswer, type SqlCaps, type SqlRows, type SqlSession,
+  isTimeout, openSession, queryFailedReason, RowCollector, SqlRunError, type CallOutcome, type SessionDialect, type SqlAnswer, type SqlCaps, type SqlRows,
+  type SqlSession,
 } from './runner';
 
 /** What a run runs on: its dialect, and its own driver, built for it. */
@@ -27,6 +29,17 @@ export interface SqlRunRequest extends SqlCaps {
   lists?: boolean;
   /** Only a SELECT runs (an export's statement): an EXPLAIN is refused, `not_select`. */
   selectOnly?: boolean;
+  /**
+   * A procedure's call in place of `sql` (`procedures.ts`): the routine, by
+   * its name's parts as the connection allows it, and its arguments. xcube
+   * writes the call; no text of the client's runs.
+   */
+  call?: { call: ProcedureCall; parts: string[] };
+}
+
+/** A procedure's refusal as a run's: its code and reason, its call redacted of its values. */
+export function procedureFailure(e: ProcedureError, call: ProcedureCall): SqlRunError {
+  return new SqlRunError(e.code, e.message, redactedCall(call), 'call', null, null, null, e.reason);
 }
 
 /** Where runs are noted while they run, so that a cancel reaches the instance running one. */
@@ -123,17 +136,12 @@ export class SqlRuns {
     return this.local.size;
   }
 
-  /**
-   * Runs a statement read-only, its rows to its caps. `collect` takes the
-   * rows instead, as they come (an export, `export.ts`).
-   */
-  public async run(model: string, target: SqlTarget, request: SqlRunRequest, collect?: RowCollector): Promise<SqlAnswer> {
-    const { dialect } = target;
-    const caps: SqlCaps = {
-      maxRows: request.maxRows, timeoutMs: request.timeoutMs, maxBytes: request.maxBytes, maxBytesBilled: request.maxBytesBilled,
-    };
-    let classified: ReturnType<typeof classifySql>;
-    let sql: string;
+  /** A client's statement as it runs: its values bound, checked read-only, and capped on Cube Store. */
+  protected static statementOf(dialect: SessionDialect, request: SqlRunRequest): {
+    classified: { statement: SqlAnswer['statement']; redactedSql: string };
+    sql: string;
+    binds: SqlBind[];
+  } {
     let binds: SqlBind[] = [];
     try {
       if (dialect === 'athena' && request.maxBytesBilled !== undefined) {
@@ -159,7 +167,7 @@ export class SqlRuns {
         // The statement as it runs, xcube's placeholders in its {{name}}s' places: what the check reads.
         ({ sql: text, binds } = bindParameters(request.sql, dialect as SqlDialect, request.parameters, { lists: request.lists }));
       }
-      classified = classifySql(text, dialect as SqlDialect);
+      const classified = classifySql(text, dialect as SqlDialect);
       if (request.selectOnly && classified.statement !== 'select') {
         throw new SqlRunError(
           'not_select',
@@ -169,9 +177,10 @@ export class SqlRuns {
         );
       }
       // Cube Store answers every row at once: asked for one more than the cap.
-      sql = dialect === 'cubestore' && classified.statement === 'select'
+      const sql = dialect === 'cubestore' && classified.statement === 'select'
         ? withRowCap(classified.sql, 'cubestore', request.maxRows + 1)
         : classified.sql;
+      return { classified, sql, binds };
     } catch (e) {
       if (e instanceof SqlRefusal) {
         throw new SqlRunError(e.code, e.message, e.redactedSql, e.statement, null, null, null, null, e.refused);
@@ -181,6 +190,21 @@ export class SqlRuns {
       }
       throw e;
     }
+  }
+
+  /**
+   * Runs a statement read-only, its rows to its caps. `collect` takes the
+   * rows instead, as they come (an export, `export.ts`).
+   */
+  public async run(model: string, target: SqlTarget, request: SqlRunRequest, collect?: RowCollector): Promise<SqlAnswer> {
+    const { dialect } = target;
+    const caps: SqlCaps = {
+      maxRows: request.maxRows, timeoutMs: request.timeoutMs, maxBytes: request.maxBytes, maxBytesBilled: request.maxBytesBilled,
+    };
+    const { classified, sql, binds } = request.call
+      // Written by the session from the catalogue: nothing of the client's to check.
+      ? { classified: { statement: 'call' as const, redactedSql: redactedCall(request.call.call) }, sql: '', binds: [] as SqlBind[] }
+      : SqlRuns.statementOf(dialect, request);
     const { statement, redactedSql } = classified;
     const fail = (
       code: SqlRunError['code'],
@@ -266,11 +290,24 @@ export class SqlRuns {
       const clock = setTimeout(() => stop('timeout'), request.timeoutMs + CLOCK_GRACE_MS);
       clock.unref?.();
       const rows = collect ?? new RowCollector(request.maxRows, request.maxBytes);
+      let outcome: CallOutcome | null = null;
       try {
-        await Promise.race([session.run(sql, rows, binds), abandoned]);
+        if (request.call) {
+          const { call, parts } = request.call;
+          if (!session.call) {
+            throw new ProcedureError('procedure_unsupported', `${target.label} calls no procedures`, dialect);
+          }
+          const called = await Promise.race([session.call(call, parts, rows), abandoned]);
+          outcome = called === 'abandoned' ? null : called;
+        } else {
+          await Promise.race([session.run(sql, rows, binds), abandoned]);
+        }
       } catch (e: any) {
         if (e instanceof SqlRunError) {
           throw e;
+        }
+        if (e instanceof ProcedureError && !reason) {
+          throw procedureFailure(e, request.call!.call);
         }
         if (reason) {
           throw stopped(ranAt, rows.stopped());
@@ -304,6 +341,7 @@ export class SqlRuns {
         durationMs: Date.now() - ranAt,
         statement,
         redactedSql,
+        ...(outcome ? { ignoredResultSets: outcome.ignoredResultSets } : {}),
       };
     } finally {
       this.local.delete(request.runId);

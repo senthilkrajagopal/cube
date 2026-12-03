@@ -248,6 +248,36 @@ function placeholder(dialect: SqlDialect, slot: string, parameter: { type: Param
   }
 }
 
+/** Whether a dialect's placeholders are positional, one value per place (`?`), rather than named or numbered for reuse. */
+const POSITIONAL = new Set<SqlDialect>(['mysql', 'snowflake', 'db2', 'teradata', 'tdv']);
+
+/** The dialects a statement xcube writes itself binds on (`boundValue`): a procedure's call. */
+export type BoundDialect = 'postgres' | 'redshift' | 'mysql' | 'mssql' | 'oracle' | 'tdv';
+
+/**
+ * One value of a statement xcube writes itself (a procedure's call, never a
+ * client's text): its typed placeholder, the `n`-th of the statement (from
+ * 1), and its bind, as `bindParameters` writes each. Throws `ParameterError`
+ * when the value isn't of its type.
+ */
+export function boundValue(dialect: BoundDialect, n: number, name: string, type: ParameterType, given: string | boolean): { text: string; bind: SqlBind } {
+  const problem = invalid(name, { type, value: given });
+  if (problem) {
+    throw new ParameterError('invalid_value', problem, '');
+  }
+  let value = given;
+  if (type === 'datetime') {
+    value = fullDateTime(String(given));
+    value = dialect === 'tdv' ? value.replace('T', ' ') : value;
+  }
+  if (POSITIONAL.has(dialect)) {
+    return { text: placeholder(dialect, '?', { type, value }), bind: { id: String(n), type, value } };
+  }
+  const slot = { postgres: `$${n}`, redshift: `$${n}`, mssql: `@p${n}`, oracle: `:p${n}` }[dialect as string]!;
+  const id = dialect === 'postgres' || dialect === 'redshift' ? String(n) : `p${n}`;
+  return { text: placeholder(dialect, slot, { type, value }), bind: { id, type, value } };
+}
+
 /** The kinds of token `CAST('…' AS TYPE)` reads as, and with a precision and scale. */
 const CAST_KINDS = ['word', 'op', 'string', 'word', 'word', 'op'];
 const DECIMAL_CAST_KINDS = ['word', 'op', 'string', 'word', 'word', 'op', 'number', 'op', 'number', 'op', 'op'];
@@ -287,9 +317,6 @@ function typedLiteral(dialect: SqlDialect, type: ParameterType, value: string | 
       return { text: value ? 'TRUE' : 'FALSE', kinds: ['word'] };
   }
 }
-
-/** Whether a dialect's placeholders are positional, one value per place (`?`), rather than named or numbered for reuse. */
-const POSITIONAL = new Set<SqlDialect>(['mysql', 'snowflake', 'db2', 'teradata', 'tdv']);
 
 /** Whether only blanks stand between `at` and the nearest `(` before it, and the nearest `)` after `end`. */
 function inParentheses(sql: string, start: number, end: number): boolean {

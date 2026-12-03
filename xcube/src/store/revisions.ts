@@ -182,6 +182,8 @@ export interface StoredConnection {
   sealed: Record<string, unknown>;
   /** The client's revision id of each secret, reported back as what a live driver uses. */
   revisions: Record<string, string>;
+  /** The procedures a run may call on it, by their exact names (`sql/procedures.ts`). */
+  procedures: string[];
   version: number;
   updatedAt: Date;
 }
@@ -279,7 +281,7 @@ export interface RevisionStore {
    * may refuse it by throwing.
    */
   putConnection(
-    connection: Omit<StoredConnection, 'version' | 'updatedAt'>,
+    connection: Omit<StoredConnection, 'version' | 'updatedAt' | 'procedures'> & { procedures?: string[] },
     guard?: (connections: StoredConnection[]) => Promise<void>,
   ): Promise<StoredConnection>;
   /**
@@ -702,6 +704,7 @@ export class PgRevisionStore implements RevisionStore {
       fields: row.fields,
       sealed: row.sealed,
       revisions: row.revisions,
+      procedures: row.procedures ?? [],
       version: versionOf(row.version),
       updatedAt: new Date(row.updated_at),
     };
@@ -716,7 +719,7 @@ export class PgRevisionStore implements RevisionStore {
   }
 
   public async putConnection(
-    c: Omit<StoredConnection, 'version' | 'updatedAt'>,
+    c: Omit<StoredConnection, 'version' | 'updatedAt' | 'procedures'> & { procedures?: string[] },
     guard?: (connections: StoredConnection[]) => Promise<void>,
   ): Promise<StoredConnection> {
     const { s } = this;
@@ -729,14 +732,17 @@ export class PgRevisionStore implements RevisionStore {
         await guard(rows.map((row) => this.connectionOf(row)));
       }
       const { rows: [row] } = await client.query(
-        `INSERT INTO ${s}.connections (model, name, folder_id, driver, auth_method, fields, sealed, revisions, version)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, nextval('${s}.connection_versions'))
+        `INSERT INTO ${s}.connections (model, name, folder_id, driver, auth_method, fields, sealed, revisions, procedures, version)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, nextval('${s}.connection_versions'))
          ON CONFLICT (model, name) DO UPDATE SET
            folder_id = EXCLUDED.folder_id, driver = EXCLUDED.driver, auth_method = EXCLUDED.auth_method,
            fields = EXCLUDED.fields, sealed = EXCLUDED.sealed, revisions = EXCLUDED.revisions,
-           version = EXCLUDED.version, updated_at = now()
+           procedures = EXCLUDED.procedures, version = EXCLUDED.version, updated_at = now()
          RETURNING *`,
-        [c.model, c.name, c.folderId, c.driver, c.authMethod, JSON.stringify(c.fields), JSON.stringify(c.sealed), JSON.stringify(c.revisions)]
+        [
+          c.model, c.name, c.folderId, c.driver, c.authMethod, JSON.stringify(c.fields), JSON.stringify(c.sealed), JSON.stringify(c.revisions),
+          JSON.stringify(c.procedures ?? []),
+        ]
       );
       const stored = this.connectionOf(row);
       await client.query('SELECT pg_notify($1, $2)', [
