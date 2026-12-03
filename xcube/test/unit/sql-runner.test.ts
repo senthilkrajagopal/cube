@@ -608,4 +608,24 @@ describe('the SQL runner: runs', () => {
     await Promise.all(running);
     expect(runs.running).toBe(0);
   });
+
+  test('the most runs at once is the instance\'s setting (XCUBE_MAX_SQL_RUNS)', async () => {
+    const runs = new SqlRuns('here', () => null, () => undefined, 120000, 2);
+    const releases: (() => void)[] = [];
+    const waiting = () => cubeStoreTarget(() => new Promise((resolve) => {
+      releases.push(() => resolve([]));
+    }));
+    const running = [runs.run('m', waiting(), request({ runId: 'a' })), runs.run('m', waiting(), request({ runId: 'b' }))];
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await expect(runs.run('m', waiting(), request({ runId: 'c' })))
+      .rejects.toMatchObject({ code: 'busy', message: 'This instance runs 2 statements already; try again' });
+    releases.forEach((release) => release());
+    await Promise.all(running);
+    // Room again once they end.
+    const again = runs.run('m', waiting(), request({ runId: 'c' }));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    releases.forEach((release) => release());
+    await again;
+    expect(runs.running).toBe(0);
+  });
 });

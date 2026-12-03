@@ -215,6 +215,7 @@ In both modes:
 | `XCUBE_COMPILE_QUEUE` | `4` | Imports and checks that may wait to compile; more answer `503` |
 | `XCUBE_COMPILE_WAIT_MS` | `120000` | How long one may wait |
 | `XCUBE_CATCH_UP_MS` | `10000` | How long a request naming a newer revision waits for it |
+| `XCUBE_MAX_SQL_RUNS` | `16` | The most SQL runs and exports one instance holds at once (1 to 1,000); more answer `503 busy`. Each holds up to its byte cap of rows (an export streams), and a JDBC one a thread of Node's pool (`UV_THREADPOOL_SIZE`) while it waits on the database |
 | `XCUBE_CUBESTORE_QUERY_TIMEOUT` | `120` | Cube Store's own query timeout in seconds, as set on it (`CUBESTORE_QUERY_TIMEOUT`): when a stopped SQL run that Cube Store runs on ends at the latest |
 | `XCUBE_ALLOW_POD_ROLE` | unset | `true` lets Athena and DuckDB S3 connections sign in as the Cube pods' own AWS role (`pod-role`). Unset, they must carry an access key |
 | `XCUBE_ENGINE_ALLOW_HTTP` | unset | `true` lets an `engine` connection's `baseUrl` be `http://`, its token sent in the clear. Unset, it must be `https://` |
@@ -1324,7 +1325,7 @@ a UDF someone created; on Db2 a function that modifies data (a login with
 - BigQuery takes `maxBytesBilled` too: its job fails, without charge, past it.
   Athena refuses it (`cap_unsupported`): only its workgroup's
   `BytesScannedCutoffPerQuery` caps what a query scans.
-- At most 16 runs at once on an instance (`503 busy` past that).
+- At most `XCUBE_MAX_SQL_RUNS` runs at once on an instance (16 by default; `503 busy` past that).
 
 **A run stopped at its time cap, or cancelled, answers the rows it read
 before**, marked `truncated: "stopped"`, beside its `422` and `code`. How many
@@ -1958,7 +1959,7 @@ columns?, timeoutMs? }` (`src/sql/export.ts`).
   read-only layers, a connection of its own, the database's own statement
   timeout from `timeoutMs` (30 minutes by default, at most 6 hours), and a
   cancel by its `runId` from any instance (`POST …/sql/cancel`). A client that
-  goes away cancels it. It counts among an instance's 16 runs.
+  goes away cancels it. It counts among an instance's runs (`XCUBE_MAX_SQL_RUNS`).
 - **The answer is NDJSON** (`application/x-ndjson`), gzipped where the
   request accepts it (`Accept-Encoding: gzip`): a `{"columns":[{name,type}]}`
   line, a JSON array per row, each cell as the SQL runner gives it, and a last

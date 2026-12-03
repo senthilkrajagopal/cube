@@ -207,6 +207,7 @@ describe('settingsFromEnv', () => {
       compileQueue: 4,
       catchUpMs: 10000,
       connectionHeartbeatMs: 600000,
+      maxSqlRuns: 16,
       adminTokens: [TOKEN, OLD_TOKEN],
       limits: { maxBytes: 33554432, maxFiles: 50000 },
     });
@@ -218,6 +219,15 @@ describe('settingsFromEnv', () => {
     expect(settingsFromEnv({ ...env, XCUBE_MAX_SNAPSHOT_FILES: '1' })!.limits.maxFiles).toBe(1);
     expect(() => settingsFromEnv({ ...env, XCUBE_MAX_SNAPSHOT_FILES: '100001' })).toThrow(/XCUBE_MAX_SNAPSHOT_FILES must be from 1 to 100000/);
     expect(() => settingsFromEnv({ ...env, XCUBE_MAX_SNAPSHOT_FILES: '0' })).toThrow(/from 1 to 100000/);
+  });
+
+  test('takes an instance\'s most SQL runs at once from 1 to 1000', () => {
+    const env = { XCUBE_DATABASE_URL: 'postgres://x' };
+    expect(settingsFromEnv({ ...env, XCUBE_MAX_SQL_RUNS: '64' })!.maxSqlRuns).toBe(64);
+    expect(settingsFromEnv({ ...env, XCUBE_MAX_SQL_RUNS: '1' })!.maxSqlRuns).toBe(1);
+    expect(() => settingsFromEnv({ ...env, XCUBE_MAX_SQL_RUNS: '0' })).toThrow(/XCUBE_MAX_SQL_RUNS must be from 1 to 1000/);
+    expect(() => settingsFromEnv({ ...env, XCUBE_MAX_SQL_RUNS: '1001' })).toThrow(/from 1 to 1000/);
+    expect(() => settingsFromEnv({ ...env, XCUBE_MAX_SQL_RUNS: 'many' })).toThrow(/whole number/);
   });
 
   test('refuses short tokens, the API secret, bad numbers and schema names', () => {

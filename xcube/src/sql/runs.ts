@@ -76,7 +76,11 @@ const RUN_ON_MAX_MS = 24 * 60 * 60 * 1000;
 /** How often a followed run's note is kept, so that it lapses within minutes of its instance stopping. */
 const TOUCH_MS = 60000;
 
-/** At most this many runs at once on one instance: each holds up to its byte cap of rows, beside the queries it serves. */
+/**
+ * At most this many runs at once on one instance, by default
+ * (`XCUBE_MAX_SQL_RUNS`): each holds up to its byte cap of rows, beside the
+ * queries it serves.
+ */
 export const MAX_RUNS = 16;
 
 const elapsed = (ms: number) => `${Math.round(ms / 100) / 10} s`;
@@ -111,6 +115,8 @@ export class SqlRuns {
     protected readonly log: (message: string, params?: Record<string, unknown>) => void,
     /** Cube Store's own query timeout (`CUBESTORE_QUERY_TIMEOUT`): when a query it runs on ends at the latest. */
     protected readonly cubeStoreTimeoutMs: number = 120000,
+    /** The most runs at once on this instance (`XCUBE_MAX_SQL_RUNS`). */
+    protected readonly maxRuns: number = MAX_RUNS,
   ) {}
 
   public get running(): number {
@@ -189,8 +195,8 @@ export class SqlRuns {
     if (this.local.has(request.runId) || this.stopping.has(request.runId)) {
       throw fail('run_in_progress', `Run ${request.runId} is running`);
     }
-    if (this.local.size >= MAX_RUNS) {
-      throw fail('busy', `This instance runs ${MAX_RUNS} statements already; try again`);
+    if (this.local.size >= this.maxRuns) {
+      throw fail('busy', `This instance runs ${this.maxRuns} statements already; try again`);
     }
     const registry = this.registry();
     const expiresAt = new Date(Date.now() + CONNECT_MS + request.timeoutMs + CANCEL_GRACE_MS + 60000);

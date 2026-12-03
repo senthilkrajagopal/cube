@@ -608,7 +608,9 @@ export class XcubeRuntime {
     );
     // A connection changed: the model's sync serves a new identity as a new epoch.
     this.connections.onChanged = (model) => this.sync(model).catch(() => undefined);
-    this.sqlRuns = new SqlRuns(this.instanceId, () => this.ops, (m, p) => this.log(m, p), settings.cubeStoreQueryTimeoutMs ?? 120000);
+    this.sqlRuns = new SqlRuns(
+      this.instanceId, () => this.ops, (m, p) => this.log(m, p), settings.cubeStoreQueryTimeoutMs ?? 120000, settings.maxSqlRuns,
+    );
     this.verifier = new TokenVerifier(this.tokens, {
       modelClaim: () => this.options?.modelClaim ?? 'xcubeModel',
       revisionClaim: () => this.options?.revisionClaim ?? 'xcubeRevision',

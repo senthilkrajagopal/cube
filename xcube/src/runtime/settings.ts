@@ -1,6 +1,7 @@
 import { DEFAULT_LIMITS, MAX_FILES_RANGE, type SnapshotLimits } from '../model/snapshot';
 import { duckdbSettingsFromEnv } from '../connections/duckdb';
 import { exportFetchFromEnv } from '../sql/export';
+import { MAX_RUNS } from '../sql/runs';
 import { assertSchemaName } from '../store/db';
 
 /** xcube's runtime settings, from `XCUBE_*`. */
@@ -28,6 +29,8 @@ export interface XcubeSettings {
   connectionHeartbeatMs?: number;
   /** Cube Store's own query timeout, as set on it (`CUBESTORE_QUERY_TIMEOUT`): when a SQL run it runs on ends at the latest. */
   cubeStoreQueryTimeoutMs?: number;
+  /** The most SQL runs and exports at once on one instance (`MAX_RUNS` when absent). */
+  maxSqlRuns?: number;
   /** Bearer tokens the admin routes accept. */
   adminTokens: string[];
   /** Most models one process keeps state for; a model beyond it is refused. */
@@ -125,6 +128,16 @@ function cubeStoreTimeout(seconds: number): number {
   return seconds;
 }
 
+/** The most SQL runs and exports one instance may hold at once. */
+export const MAX_SQL_RUNS_RANGE = { min: 1, max: 1000 };
+
+function maxSqlRuns(runs: number): number {
+  if (runs < MAX_SQL_RUNS_RANGE.min || runs > MAX_SQL_RUNS_RANGE.max) {
+    throw new Error(`XCUBE_MAX_SQL_RUNS must be from ${MAX_SQL_RUNS_RANGE.min} to ${MAX_SQL_RUNS_RANGE.max}`);
+  }
+  return runs;
+}
+
 function heartbeat(ms: number): number {
   if (ms < 10000 || ms > 30 * 60 * 1000) {
     throw new Error('XCUBE_CONNECTION_HEARTBEAT_MS must be from 10000 to 1800000: well within the hour a report counts for');
@@ -200,6 +213,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): XcubeSett
     catchUpMs: number(env, 'XCUBE_CATCH_UP_MS', 10000),
     connectionHeartbeatMs: heartbeat(number(env, 'XCUBE_CONNECTION_HEARTBEAT_MS', DEFAULT_CONNECTION_HEARTBEAT_MS)),
     cubeStoreQueryTimeoutMs: cubeStoreTimeout(number(env, 'XCUBE_CUBESTORE_QUERY_TIMEOUT', 120)) * 1000,
+    maxSqlRuns: maxSqlRuns(number(env, 'XCUBE_MAX_SQL_RUNS', MAX_RUNS)),
     adminTokens,
     maxModels: number(env, 'XCUBE_MAX_MODELS', 1000),
     modules: {
