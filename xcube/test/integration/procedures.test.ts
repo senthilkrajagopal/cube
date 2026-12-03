@@ -1,7 +1,8 @@
 /**
  * Procedure runs end to end (wechart's X-1): a routine the connection allows,
  * called by its name and its arguments' values, its first result set streamed
- * as an export's NDJSON. The PostgreSQL data source is the test database
+ * as an export's NDJSON; and describes (X-3), a statement's columns without
+ * its rows. The PostgreSQL data source is the test database
  * itself; each other server runs its part when given:
  *
  *   XCUBE_TEST_DATABASE_URL        xcube's store (Postgres), always needed
@@ -327,5 +328,48 @@ describeWithDatabase('procedure runs: a routine the connection allows, its first
       }
       await conn.close();
     }
+  });
+
+  describe('describe: a statement\'s columns and types without its rows, named as a run names them', () => {
+    const describe = (connection: string, body: object) => admin('post', `/connections/${connection}/describe`, { runId: crypto.randomUUID(), ...body });
+    const ran = async (connection: string, body: object) => (await admin('post', `/connections/${connection}/sql`, { runId: crypto.randomUUID(), ...body })
+      .expect(200)).body.columns;
+
+    test('PostgreSQL: the statement run wrapped to answer no row; its values bound; a SELECT only', async () => {
+      const statement = { sql: `SELECT id, region, amount * 2 AS twice FROM ${warehouse}.orders WHERE region = {{r}}`, parameters: { r: { type: 'text', value: 'EU' } } };
+      const res = await describe('default', statement).expect(200);
+      expect(res.body).toMatchObject({ method: 'wrap', statement: 'select' });
+      expect(res.body.columns).toEqual([{ name: 'id', type: 'int4' }, { name: 'region', type: 'text' }, { name: 'twice', type: 'numeric' }]);
+      expect(res.body.columns).toEqual(await ran('default', statement));
+      expect(res.body.rows).toBeUndefined();
+      expect((await describe('default', { sql: `EXPLAIN SELECT 1` }).expect(400)).body.code).toBe('not_select');
+      expect((await describe('default', { sql: `DELETE FROM ${warehouse}.orders` }).expect(400)).body.code).toBe('not_read_only');
+    });
+
+    (MYSQL ? test : test.skip)('MySQL: a prepared statement\'s columns, nothing run', async () => {
+      const statement = { sql: 'SELECT n, \'x\' AS b, CAST(n AS DECIMAL(10, 2)) AS d FROM (SELECT 1 AS n) t WHERE n = {{v}}', parameters: { v: { type: 'number', value: '1' } } };
+      const res = await describe('mysql', statement).expect(200);
+      expect(res.body.method).toBe('describe');
+      expect(res.body.columns.map((c: any) => c.name)).toEqual(['n', 'b', 'd']);
+      expect(res.body.columns).toEqual(await ran('mysql', statement));
+    });
+
+    (MSSQL ? test : test.skip)('SQL Server: sp_describe_first_result_set, a CTE and an ORDER BY included; a temp table can\'t be', async () => {
+      const statement = {
+        sql: 'WITH c AS (SELECT CAST(1 AS int) AS a, N\'x\' AS b, CAST(2.5 AS decimal(10, 2)) AS d) SELECT a, b, d FROM c WHERE b = {{v}} ORDER BY a',
+        parameters: { v: { type: 'text', value: 'x' } },
+      };
+      const res = await describe('mssql', statement).expect(200);
+      expect(res.body).toMatchObject({ method: 'describe', columns: [{ name: 'a', type: 'int' }, { name: 'b', type: 'nvarchar' }, { name: 'd', type: 'decimal' }] });
+      expect(res.body.columns).toEqual(await ran('mssql', statement));
+      expect((await describe('mssql', { sql: 'SELECT * FROM #nowhere' }).expect(422)).body.code).toBe('describe_unsupported');
+    });
+
+    (ORACLE ? test : test.skip)('Oracle: the statement parsed, never executed', async () => {
+      const statement = { sql: 'SELECT 1 AS a, \'x\' AS b, SYSDATE AS c FROM dual WHERE 1 = {{v}}', parameters: { v: { type: 'number', value: '1' } } };
+      const res = await describe('oracle', statement).expect(200);
+      expect(res.body.method).toBe('describe');
+      expect(res.body.columns).toEqual(await ran('oracle', statement));
+    });
   });
 });

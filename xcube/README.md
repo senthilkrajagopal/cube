@@ -2042,6 +2042,33 @@ columns?, timeoutMs? }` (`src/sql/export.ts`).
   `404 unknown_connection` here, and `400 bad_request` (its body invalid)
   on an image without it; nothing runs either way.
 
+#### `POST …/connections/{name}/describe`
+
+A statement's result columns and their types, without its rows:
+`{ runId, sql, parameters?, timeoutMs? }` → `{ columns: [{ name, type }],
+method, durationMs, statement, redactedSql }`.
+
+- **The statement** is an export's: one SELECT, checked read-only, its
+  `{{name}}` values bound as the SQL runner binds them (lists too). An
+  EXPLAIN is `400 not_select`.
+- **`method`** says how its columns were found:
+  - `describe`: the database's own, which runs nothing. Oracle parses it
+    (`getStatementInfo`), MySQL prepares it, SQL Server describes it
+    (`sp_describe_first_result_set`, a CTE and an `ORDER BY` included), and
+    BigQuery dry-runs it (free).
+  - `wrap`: on every other database, the statement run as
+    `SELECT * FROM (<statement>) xcube_describe WHERE 1 = 0`, which planners
+    prune before reading. Athena still bills its smallest query, and Hive may
+    still plan a job.
+- **Each type is named as a run names it** on that database (the SQL runner's
+  and the export route's `columns`): SQL Server's without its length
+  (`nvarchar`, not `nvarchar(50)`).
+- **`422 describe_unsupported`**: the database's describe can't tell this
+  statement's columns without running it (a SQL Server temp table or dynamic
+  SQL; a BigQuery dry run without a schema). It is never run instead.
+- **It is a SQL run**: it counts among the instance's runs, and stops at
+  `timeoutMs` (30 s by default, at most 10 minutes).
+
 #### `POST …/connections/{name}/procedure`
 
 Streams the first result set of a stored procedure, or of a function that

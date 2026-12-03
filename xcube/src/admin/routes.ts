@@ -279,9 +279,20 @@ const procedureSchema = Joi.object({
     .default(EXPORT_TIMEOUT_MS),
 });
 
+const describeSchema = Joi.object({
+  runId: Joi.string().pattern(RUN_ID).required(),
+  sql: Joi.string().min(1).max(100000).required(),
+  parameters: exportSchema.extract('parameters'),
+  timeoutMs: Joi.number().integer().min(1000).max(10 * 60 * 1000)
+    .default(30000),
+});
+
 const sqlCancelSchema = Joi.object({
   runId: Joi.string().pattern(RUN_ID).required(),
 });
+
+/** What a SQL-run route answers: a run's answer, or a describe's columns and method. */
+type RunAnswer = Pick<SqlAnswer, 'statement' | 'durationMs' | 'redactedSql'> & Partial<SqlAnswer> & { method?: 'describe' | 'wrap' };
 
 /** How each way a SQL run fails is answered. */
 const SQL_STATUS: Record<SqlFailure, number> = {
@@ -304,6 +315,7 @@ const SQL_STATUS: Record<SqlFailure, number> = {
   unknown_procedure: 404,
   procedure_unsupported: 400,
   invalid_arguments: 400,
+  describe_unsupported: 422,
 };
 
 const overlaySchema = Joi.object({
@@ -834,9 +846,15 @@ export function initAdminRoutes(
    * failure with its code; neither the SQL nor the database's message is
    * logged, only what ran where and how it ended.
    */
-  const runSql = (route: string, targetOf: (req: Request) => { connection: string; overlay?: string } | { cubeStore: true }) => handle(route, async (req, res) => {
+  const runSql = (
+    route: string,
+    targetOf: (req: Request) => { connection: string; overlay?: string } | { cubeStore: true },
+    schema: Joi.ObjectSchema = sqlSchema,
+    execute: (model: string, target: { connection: string; overlay?: string } | { cubeStore: true }, body: any) => Promise<RunAnswer>
+      = (model, target, body) => runtime.runSql(model, target, body),
+  ) => handle(route, async (req, res) => {
     const model = modelOf(req);
-    const body = valid<any>(sqlSchema, req.body);
+    const body = valid<any>(schema, req.body);
     const target = targetOf(req);
     await requireModel(model);
     const started = Date.now();
@@ -846,7 +864,7 @@ export function initAdminRoutes(
       runId: body.runId,
     };
     try {
-      const answer = await runtime.runSql(model, target, body);
+      const answer = await execute(model, target, body);
       logger('xcube: SQL run', {
         ...logged, outcome: 'ok', statement: answer.statement, rows: answer.rowCount, truncated: answer.truncated, durationMs: answer.durationMs,
       });
@@ -891,6 +909,20 @@ export function initAdminRoutes(
   }));
 
   app.post(`${base}/cubestore/sql`, auth, json, runSql('cubestore-sql', () => ({ cubeStore: true })));
+
+  // A statement's result columns and types, without its rows: the database's own describe, or the statement run to answer none.
+  app.post(`${base}/connections/:name/describe`, auth, json, runSql(
+    'describe',
+    (req) => ({ connection: connectionNameOf(req) }),
+    describeSchema,
+    async (model, target, body) => {
+      const answer = await runtime.describeSql(model, (target as { connection: string }).connection, body);
+      // Its columns and how they were found; no rows.
+      return {
+        columns: answer.columns, method: answer.describe, durationMs: answer.durationMs, statement: answer.statement, redactedSql: answer.redactedSql,
+      };
+    },
+  ));
 
   /**
    * Streams rows of a stored connection as NDJSON (`sql/export.ts`), gzipped

@@ -59,13 +59,26 @@ export interface SqlAnswer extends SqlRows {
   redactedSql: string;
   /** A procedure's call: the result sets it answered beyond the first, unread. */
   ignoredResultSets?: number;
+  /** A describe: how its columns were found, the database's own describe or the statement run to answer no row. */
+  describe?: 'describe' | 'wrap';
+}
+
+/** A statement the database's own describe can't describe (a SQL Server temp table, a BigQuery dry run without a schema). */
+export class DescribeUnsupported extends Error {}
+
+/**
+ * A statement run to answer no row, for its columns: wrapped as a derived
+ * table under a predicate no row holds, which planners prune before reading.
+ */
+export function describeWrapped(sql: string): string {
+  return `SELECT * FROM (${sql}) xcube_describe WHERE 1 = 0`;
 }
 
 /** How a run failed: refused, stopped, or failed on the database. */
 export type SqlFailure = 'not_read_only' | 'several_statements' | 'timeout' | 'cancelled' | 'connect_failed' | 'query_failed'
   | 'unknown_connection' | 'unknown_overlay' | 'run_in_progress' | 'busy' | 'invalid_parameters' | 'parameters_unsupported'
   | 'cap_unsupported' | 'not_select' | 'driver_unavailable'
-  | 'procedure_not_allowed' | 'unknown_procedure' | 'procedure_unsupported' | 'invalid_arguments';
+  | 'procedure_not_allowed' | 'unknown_procedure' | 'procedure_unsupported' | 'invalid_arguments' | 'describe_unsupported';
 
 export class SqlRunError extends Error {
   public constructor(
@@ -199,6 +212,13 @@ export interface SqlSession {
    * set read as `run` reads rows. Absent where the database takes none.
    */
   call?(call: ProcedureCall, parts: string[], rows: RowCollector): Promise<CallOutcome>;
+  /**
+   * A statement's result columns, as `run` names them, from the database's
+   * own describe, without running it. Absent where the database has none:
+   * the statement is then run wrapped to answer no row (`describeWrapped`).
+   * Throws `DescribeUnsupported` where the database can't describe this one.
+   */
+  describe?(sql: string, binds: SqlBind[]): Promise<SqlColumn[]>;
   /** Why this connection can't bind these values, if it can't (an Oracle before 23ai, a Boolean). */
   unbindable?(binds: SqlBind[]): string | null;
   /** Stops the statement on the database, as far as it can; never throws. */
@@ -426,6 +446,17 @@ async function mysqlSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
         query.on('end', () => resolve());
       });
     },
+    async describe(sql) {
+      // A prepared statement's columns: the server parses it, and runs nothing.
+      const statement: any = await new Promise((resolve, reject) => {
+        conn.prepare({ sql }, (e: Error | null, prepared: any) => (e ? reject(e) : resolve(prepared)));
+      });
+      try {
+        return (statement.columns ?? []).map((f: any) => ({ name: f.name, type: Types[f.columnType ?? f.type] ?? null }));
+      } finally {
+        statement.close();
+      }
+    },
     async call(call, parts, rows) {
       const { schema, name } = mysqlName(parts);
       const plan = planMysql(call, parts, await conn.execute(MYSQL_CATALOGUE, [schema, name]));
@@ -548,13 +579,29 @@ async function bigquerySession(driver: any, caps: SqlCaps, refuse: Refuse): Prom
   const bq = driver.bigquery;
   const location = driver.options?.location;
   let job: any = null;
+  // Named `@p1`, each with its type: on the dry run too, which must see the statement as it runs.
+  const boundOf = (binds: SqlBind[]) => (binds.length ? {
+    params: Object.fromEntries(binds.map((b) => [b.id, b.value])),
+    types: Object.fromEntries(binds.map((b) => [b.id, bigQueryType(b)])),
+  } : {});
   return {
+    async describe(sql, binds) {
+      // The dry run's schema: free, and nothing runs. A wrapped run would bill what it scans.
+      const [dry] = await bq.createQueryJob({
+        query: sql, dryRun: true, useLegacySql: false, location, ...boundOf(binds),
+      });
+      const type = dry?.metadata?.statistics?.query?.statementType;
+      if (type !== 'SELECT') {
+        refuse(`BigQuery's dry run reads the statement as ${String(type ?? 'unknown')}: only a SELECT runs here`, String(type ?? 'unknown').toLowerCase());
+      }
+      const fields: any[] | undefined = dry?.metadata?.statistics?.query?.schema?.fields;
+      if (!Array.isArray(fields)) {
+        throw new DescribeUnsupported('BigQuery\'s dry run gave no schema for this statement');
+      }
+      return fields.map((f) => ({ name: f.name, type: f.type ?? null }));
+    },
     async run(sql, rows, binds = []) {
-      // Named `@p1`, each with its type: on the dry run too, which must see the statement as it runs.
-      const bound = binds.length ? {
-        params: Object.fromEntries(binds.map((b) => [b.id, b.value])),
-        types: Object.fromEntries(binds.map((b) => [b.id, bigQueryType(b)])),
-      } : {};
+      const bound = boundOf(binds);
       const [dry] = await bq.createQueryJob({
         query: sql, dryRun: true, useLegacySql: false, location, ...bound,
       });
@@ -654,6 +701,26 @@ async function mssqlSession(driver: any): Promise<SqlSession> {
         request.on('done', () => (failed ? reject(failed) : resolve()));
         request.query(sql);
       });
+    },
+    async describe(sql, binds) {
+      const types = mssqlTypes();
+      // Its values declared as the runs bind them: text as NVARCHAR(MAX), a boolean as BIT.
+      const declared = binds.map((b) => `@${b.id} ${b.type === 'boolean' ? 'bit' : 'nvarchar(max)'}`).join(', ');
+      const describing = transaction.request();
+      describing.input('tsql', types.NVarChar(types.MAX), sql);
+      describing.input('params', types.NVarChar(types.MAX), declared || null);
+      let found: any[];
+      try {
+        found = (await describing.query('EXEC sp_describe_first_result_set @tsql = @tsql, @params = @params')).recordset ?? [];
+      } catch (e: any) {
+        // A temp table, dynamic SQL: SQL Server can't tell its columns without running it.
+        throw new DescribeUnsupported(`SQL Server can't describe this statement without running it: ${String(e?.message ?? e)}`);
+      }
+      // Each type as a run names it (`nvarchar`, not `nvarchar(50)`).
+      return found.filter((c) => !c.is_hidden).map((c) => ({
+        name: c.name ?? '',
+        type: typeof c.system_type_name === 'string' ? c.system_type_name.replace(/\(.*\)$/, '') : null,
+      }));
     },
     async call(this: SqlSession, call: ProcedureCall, parts: string[], rows: RowCollector) {
       const types = mssqlTypes();
@@ -780,6 +847,11 @@ async function oracleSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
       } finally {
         await quietly(() => set.close());
       }
+    },
+    async describe(sql) {
+      // Parsed by the server, never executed: its select list's columns.
+      const info = await conn.getStatementInfo(sql);
+      return (info.metaData ?? []).map((m: any) => ({ name: m.name, type: m.dbTypeName ?? null }));
     },
     async call(call, parts, rows) {
       const { owner, name } = oracleName(parts);

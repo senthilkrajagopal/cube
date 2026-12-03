@@ -7,8 +7,8 @@ import {
 } from './parameters';
 import { ProcedureError, redactedCall, type ProcedureCall } from './procedures';
 import {
-  isTimeout, openSession, queryFailedReason, RowCollector, SqlRunError, type CallOutcome, type SessionDialect, type SqlAnswer, type SqlCaps, type SqlRows,
-  type SqlSession,
+  DescribeUnsupported, describeWrapped, isTimeout, openSession, queryFailedReason, RowCollector, SqlRunError,
+  type CallOutcome, type SessionDialect, type SqlAnswer, type SqlCaps, type SqlColumn, type SqlRows, type SqlSession,
 } from './runner';
 
 /** What a run runs on: its dialect, and its own driver, built for it. */
@@ -35,6 +35,12 @@ export interface SqlRunRequest extends SqlCaps {
    * writes the call; no text of the client's runs.
    */
   call?: { call: ProcedureCall; parts: string[] };
+  /**
+   * Only the statement's result columns, without its rows: the database's
+   * own describe where the session has one, else the statement wrapped to
+   * answer no row (`describeWrapped`).
+   */
+  describe?: boolean;
 }
 
 /** A procedure's refusal as a run's: its code and reason, its call redacted of its values. */
@@ -291,8 +297,15 @@ export class SqlRuns {
       clock.unref?.();
       const rows = collect ?? new RowCollector(request.maxRows, request.maxBytes);
       let outcome: CallOutcome | null = null;
+      let described: { columns: SqlColumn[]; how: 'describe' | 'wrap' } | null = null;
       try {
-        if (request.call) {
+        if (request.describe && session.describe) {
+          const found = await Promise.race([session.describe(sql, binds), abandoned]);
+          described = found === 'abandoned' ? null : { columns: found, how: 'describe' };
+        } else if (request.describe) {
+          await Promise.race([session.run(describeWrapped(sql), rows, binds), abandoned]);
+          described = { columns: rows.columns, how: 'wrap' };
+        } else if (request.call) {
           const { call, parts } = request.call;
           if (!session.call) {
             throw new ProcedureError('procedure_unsupported', `${target.label} calls no procedures`, dialect);
@@ -308,6 +321,9 @@ export class SqlRuns {
         }
         if (e instanceof ProcedureError && !reason) {
           throw procedureFailure(e, request.call!.call);
+        }
+        if (e instanceof DescribeUnsupported && !reason) {
+          throw new SqlRunError('describe_unsupported', e.message, redactedSql, statement, Date.now() - ranAt);
         }
         if (reason) {
           throw stopped(ranAt, rows.stopped());
@@ -342,6 +358,7 @@ export class SqlRuns {
         statement,
         redactedSql,
         ...(outcome ? { ignoredResultSets: outcome.ignoredResultSets } : {}),
+        ...(described ? { columns: described.columns, describe: described.how } : {}),
       };
     } finally {
       this.local.delete(request.runId);

@@ -2136,6 +2136,31 @@ export class XcubeRuntime {
   }
 
   /**
+   * A statement's result columns and their types, without its rows, on a
+   * stored connection: the database's own describe where xcube has one
+   * (Oracle, MySQL, SQL Server, BigQuery), else the statement run wrapped to
+   * answer no row. A SELECT only, checked as an export's statement is.
+   */
+  public async describeSql(
+    model: string,
+    connection: string,
+    request: { runId: string; sql: string; parameters?: Record<string, SqlParameter>; timeoutMs: number },
+  ): Promise<SqlAnswer> {
+    const run: SqlRunRequest = {
+      runId: request.runId,
+      sql: request.sql,
+      ...(request.parameters ? { parameters: request.parameters } : {}),
+      lists: true,
+      selectOnly: true,
+      describe: true,
+      timeoutMs: request.timeoutMs,
+      maxRows: 1,
+      maxBytes: 1024 * 1024,
+    };
+    return this.sqlRuns.run(model, await this.sqlTargetOf(model, { connection }, run), run);
+  }
+
+  /**
    * Streams the first result set of a procedure the connection allows
    * (`sql/procedures.ts`), as an export streams a table: a SQL run of a call
    * xcube writes from the database's catalogue, its values bound.
