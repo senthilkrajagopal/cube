@@ -35,6 +35,27 @@ public final class Jdbc {
     return System.getProperty("java.version");
   }
 
+  /** Turns autocommit off for a linked run's transaction (`sql/linked.ts`), or on again. */
+  public static void autoCommit(Connection connection, boolean on) throws SQLException {
+    connection.setAutoCommit(on);
+  }
+
+  /** Commits a linked run's transaction. */
+  public static void commit(Connection connection) throws SQLException {
+    connection.commit();
+  }
+
+  /** Rolls back what a connection's transaction holds; never throws. */
+  public static void rollback(Connection connection) {
+    try {
+      if (!connection.getAutoCommit()) {
+        connection.rollback();
+      }
+    } catch (Throwable ignored) {
+      // The connection is closed after, which ends the transaction anyway.
+    }
+  }
+
   /**
    * Closes a connection from a thread of its own, at once: closing can wait
    * on the network, and the caller never waits behind statements running.

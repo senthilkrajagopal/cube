@@ -249,9 +249,11 @@ export function pgName(parts: string[]) {
  * The call of a Postgres function: its arguments by name (positionally where
  * one has none), each cast to the type it is declared with; an argument not
  * given takes its default, where it has one. A procedure (`CALL`) or an
- * aggregate is refused: neither answers rows to a SELECT.
+ * aggregate is refused: neither answers rows to a SELECT. A linked run's
+ * step (`step`), called for what it changes, may be a procedure: `CALL`,
+ * without OUT arguments.
  */
-export function planPostgres(call: ProcedureCall, parts: string[], found: PgRoutine[]): PgPlan {
+export function planPostgres(call: ProcedureCall, parts: string[], found: PgRoutine[], options: { step?: boolean } = {}): PgPlan {
   if (!found.length) {
     throw new ProcedureError('unknown_procedure', `No function "${call.procedure}" in this database`);
   }
@@ -259,7 +261,11 @@ export function planPostgres(call: ProcedureCall, parts: string[], found: PgRout
     throw new ProcedureError('procedure_unsupported', `"${call.procedure}" names ${found.length} functions (overloads): xcube can't tell which to call`, 'overloaded');
   }
   const [routine] = found;
-  if (routine.kind !== 'f') {
+  const procedure = options.step === true && routine.kind === 'p';
+  if (procedure && routine.modes.includes('o')) {
+    throw new ProcedureError('procedure_unsupported', `"${call.procedure}" takes an OUT argument, which a step doesn't call`, 'out_argument');
+  }
+  if (routine.kind !== 'f' && !procedure) {
     throw new ProcedureError(
       'procedure_unsupported',
       routine.kind === 'p'
@@ -319,6 +325,9 @@ export function planPostgres(call: ProcedureCall, parts: string[], found: PgRout
     }
   }
   const fn = `${quotePart('postgres', parts[parts.length - 2])}.${quotePart('postgres', parts[parts.length - 1])}(${written.join(', ')})`;
+  if (procedure) {
+    return { sql: `CALL ${fn}`, binds, refcursor: false };
+  }
   const refcursor = !routine.returns_set && routine.returns === 'refcursor';
   return { sql: refcursor ? `SELECT ${fn}` : `SELECT * FROM ${fn}`, binds, refcursor };
 }

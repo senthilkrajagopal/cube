@@ -391,6 +391,17 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE ${s}.connections ADD COLUMN procedures jsonb NOT NULL DEFAULT '[]'::jsonb;
     `,
   },
+  {
+    version: 16,
+    name: 'connection updates',
+    // Additive: older code (14 on) reads and writes the columns it names, and runs no linked run.
+    minReader: 14,
+    sql: (s) => `
+      -- Whether a connection allows linked runs, and the step texts they may run by their SHA-256 (wechart's C13).
+      ALTER TABLE ${s}.connections ADD COLUMN allow_updates boolean NOT NULL DEFAULT false;
+      ALTER TABLE ${s}.connections ADD COLUMN updates jsonb NOT NULL DEFAULT '[]'::jsonb;
+    `,
+  },
 ];
 
 /** The newest schema version this code knows. */

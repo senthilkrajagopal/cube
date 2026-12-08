@@ -23,6 +23,7 @@ import { HiveError, type HiveDriver, type HiveOperation } from '../connections/h
 import { JdbcError, type JdbcDriver, type JdbcStatement } from '../connections/jdbc';
 import { trinoError } from '../connections/trino';
 import type { Refused, StatementKind } from './classify';
+import type { LinkedPart } from './linked';
 import type { SqlBind } from './parameters';
 import {
   MSSQL_CATALOGUE, MYSQL_CATALOGUE, ORACLE_ARGUMENTS, ORACLE_KIND, PG_CATALOGUE, ProcedureError,
@@ -78,7 +79,8 @@ export function describeWrapped(sql: string): string {
 export type SqlFailure = 'not_read_only' | 'several_statements' | 'timeout' | 'cancelled' | 'connect_failed' | 'query_failed'
   | 'unknown_connection' | 'unknown_overlay' | 'run_in_progress' | 'busy' | 'invalid_parameters' | 'parameters_unsupported'
   | 'cap_unsupported' | 'not_select' | 'driver_unavailable'
-  | 'procedure_not_allowed' | 'unknown_procedure' | 'procedure_unsupported' | 'invalid_arguments' | 'describe_unsupported';
+  | 'procedure_not_allowed' | 'unknown_procedure' | 'procedure_unsupported' | 'invalid_arguments' | 'describe_unsupported'
+  | 'linked_run_unsupported' | 'updates_off' | 'update_not_allowed' | 'client_too_slow';
 
 export class SqlRunError extends Error {
   public constructor(
@@ -101,6 +103,19 @@ export class SqlRunError extends Error {
 
   /** The database's own words, where the failure is worded as xcube's (its statement timeout firing): for the log. */
   public databaseMessage: string | null = null;
+
+  /** A linked run's failure: the part it failed in (`linked.ts`). */
+  public part: LinkedPart | null = null;
+
+  /** A linked run's failure: the step's place in its part, from 0 (the read's, 0). */
+  public index: number | null = null;
+
+  /** Names where in a linked run it failed. */
+  public at(part: LinkedPart, index: number | null): this {
+    this.part = part;
+    this.index = index;
+    return this;
+  }
 }
 
 /** A JSON value for a cell: binary as `\x` and hex, dates as ISO 8601, big numbers as strings. */
@@ -227,9 +242,30 @@ export interface SqlSession {
   ended?(): Promise<void>;
   /** Whether the database's own query timeout ends the statement (Cube Store's select workers), once it has run. */
   endsAtTimeout?(): boolean;
+  /**
+   * A linked run's SQL step (`linked.ts`), on a writable session: its text
+   * sent whole, its binds bound, any rows it answers dropped. The rows it
+   * changed, where the database says; `null` where it doesn't. A statement's
+   * own COMMIT or ROLLBACK acts as the database makes it, and the run's
+   * statements after it are in a transaction again, as with autocommit off.
+   */
+  step?(sql: string, binds: SqlBind[]): Promise<number | null>;
+  /** A linked run's procedure step: the routine called as `call` calls one, for what it changes; any rows dropped, none needed. */
+  callStep?(call: ProcedureCall, parts: string[]): Promise<void>;
+  /** Commits a writable session's transaction, whatever its statements left open. */
+  commit?(): Promise<void>;
   /** Rolls back, and lets the connection go; never throws. */
   close(): Promise<void>;
 }
+
+/** How a session opens: read-only, as every run's, or writable, as a linked run's (`linked.ts`). */
+export interface SessionOptions {
+  writable?: boolean;
+}
+
+/** A step's rows changed, its statements' counts together: `null` where none reported one. */
+const sumOf = (counts: (number | null | undefined)[]): number | null => counts
+  .reduce<number | null>((sum, n) => (typeof n === 'number' && Number.isFinite(n) ? (sum ?? 0) + n : sum), null);
 
 /** What a procedure's call read beyond its first result set: the result sets it left unread. */
 export interface CallOutcome {
@@ -274,7 +310,7 @@ const batchOf = (rows: RowCollector, maxRows: number, interactive = 500) => Math
  * transaction with `statement_timeout`, the statement through a cursor (the
  * extended protocol, which takes one statement) read a batch at a time.
  */
-async function pgSession(driver: any, dialect: 'postgres' | 'redshift', caps: SqlCaps): Promise<SqlSession> {
+async function pgSession(driver: any, dialect: 'postgres' | 'redshift', caps: SqlCaps, writable: boolean): Promise<SqlSession> {
   // eslint-disable-next-line global-require, @typescript-eslint/no-var-requires
   const Cursor = require('pg-cursor');
   const client = await driver.pool._factory.create();
@@ -286,12 +322,12 @@ async function pgSession(driver: any, dialect: 'postgres' | 'redshift', caps: Sq
       // The check reads a backslash as a character in a string.
       await client.query('SET standard_conforming_strings = on');
     }
-    await client.query('BEGIN READ ONLY');
+    await client.query(writable ? 'BEGIN' : 'BEGIN READ ONLY');
   } catch (e) {
     await quietly(() => driver.pool._factory.destroy(client));
     throw e;
   }
-  return {
+  const session: SqlSession = {
     async run(sql, rows, binds = []) {
       // `$n` is the n-th: each typed in the SQL (`$1::numeric`), its value text or a boolean.
       const values = binds.map((b) => b.value);
@@ -387,6 +423,27 @@ async function pgSession(driver: any, dialect: 'postgres' | 'redshift', caps: Sq
       }
     },
   };
+  if (writable) {
+    session.step = async (sql, binds) => {
+      // Without values, the simple protocol: the text runs whole, several statements and all.
+      const result = await client.query(binds.length ? { text: sql, values: binds.map((b) => b.value) } : sql);
+      // A step's own COMMIT ended the transaction: the next statements are in one again (a warning where one is open).
+      await client.query('BEGIN');
+      return sumOf((Array.isArray(result) ? result : [result]).map((r: any) => (r?.command === 'SELECT' ? null : r?.rowCount)));
+    };
+    session.commit = async () => {
+      await client.query('COMMIT');
+    };
+    if (dialect === 'postgres') {
+      session.callStep = async (call, parts) => {
+        const { catalog, schema, name } = pgName(parts);
+        const { rows: found } = await client.query(PG_CATALOGUE, [schema, name, catalog]);
+        const plan = planPostgres(call, parts, found, { step: true });
+        await client.query({ text: plan.sql, values: plan.binds.map((b) => b.value) });
+      };
+    }
+  }
+  return session;
 }
 
 /**
@@ -394,7 +451,7 @@ async function pgSession(driver: any, dialect: 'postgres' | 'redshift', caps: Sq
  * change how a string is read, `MAX_EXECUTION_TIME`, and a read-only
  * transaction; the rows streamed, and the connection dropped once enough came.
  */
-async function mysqlSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
+async function mysqlSession(driver: any, caps: SqlCaps, writable: boolean): Promise<SqlSession> {
   // eslint-disable-next-line global-require, @typescript-eslint/no-var-requires
   const { Types } = require('mysql2');
   const conn = await driver.pool._factory.create();
@@ -410,7 +467,8 @@ async function mysqlSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
       // MariaDB's, in seconds.
       await conn.execute(`SET SESSION max_statement_time = ${Math.ceil(caps.timeoutMs / 1000)}`);
     }
-    await conn.execute('START TRANSACTION READ ONLY');
+    // A linked run's: autocommit off, so a statement's own COMMIT leaves the next in a transaction too.
+    await conn.execute(writable ? 'SET SESSION autocommit = 0' : 'START TRANSACTION READ ONLY');
   } catch (e) {
     await quietly(() => driver.pool._factory.destroy(conn));
     throw e;
@@ -492,6 +550,33 @@ async function mysqlSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
       }
       return { ignoredResultSets: sets - 1 };
     },
+    ...(!writable ? {} : {
+      step(sql: string, binds: SqlBind[]) {
+        return new Promise<number | null>((resolve, reject) => {
+          const counts: number[] = [];
+          const options = { sql, rowsAsArray: true, supportBigNumbers: true, bigNumberStrings: true };
+          const query = binds.length
+            ? Object.getPrototypeOf(conn).execute.call(conn, { ...options, values: binds.map((b) => b.value) })
+            : conn.query(options);
+          // Rows are arrays: an object is a statement's own status, with the rows it changed.
+          query.on('result', (result: any) => {
+            if (result && !Array.isArray(result) && typeof result.affectedRows === 'number') {
+              counts.push(result.affectedRows);
+            }
+          });
+          query.on('error', (e: Error) => reject(e));
+          query.on('end', () => resolve(sumOf(counts)));
+        });
+      },
+      async callStep(this: SqlSession, call: ProcedureCall, parts: string[]) {
+        const { schema, name } = mysqlName(parts);
+        const plan = planMysql(call, parts, await conn.execute(MYSQL_CATALOGUE, [schema, name]));
+        await this.step!(plan.sql, plan.binds);
+      },
+      async commit() {
+        await conn.execute('COMMIT');
+      },
+    }),
     async cancel() {
       await quietly(async () => {
         const other = await driver.pool._factory.create();
@@ -513,9 +598,28 @@ async function mysqlSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
 }
 
 /** Snowflake: the driver's own connection (its session's `STATEMENT_TIMEOUT_IN_SECONDS`), one statement, rows streamed to the cap. */
-async function snowflakeSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
+async function snowflakeSession(driver: any, caps: SqlCaps, writable: boolean): Promise<SqlSession> {
   const conn = await driver.getConnection();
   let statement: any = null;
+  /** One statement (or with `count` 0, a whole script) run to its end: the statement, its rows unread. */
+  const execute = (sqlText: string, binds: SqlBind[] = [], count = 1) => new Promise<any>((resolve, reject) => {
+    statement = conn.execute({
+      sqlText,
+      ...(binds.length ? { binds: binds.map((b) => b.value) } : {}),
+      streamResult: true,
+      parameters: { MULTI_STATEMENT_COUNT: count },
+      complete: (err: Error | undefined, stmt: any) => (err ? reject(err) : resolve(stmt)),
+    });
+  });
+  if (writable) {
+    try {
+      // A linked run's: autocommit off, so a statement's own COMMIT leaves the next in a transaction too.
+      await execute('ALTER SESSION SET AUTOCOMMIT = FALSE');
+    } catch (e) {
+      await quietly(() => driver.release());
+      throw e;
+    }
+  }
   return {
     run(sql, rows, binds = []) {
       return new Promise<void>((resolve, reject) => {
@@ -555,7 +659,21 @@ async function snowflakeSession(driver: any, caps: SqlCaps): Promise<SqlSession>
         statement.cancel(() => resolve());
       }));
     },
+    ...(!writable ? {} : {
+      async step(sql: string, binds: SqlBind[]) {
+        // A script of several statements runs whole (MULTI_STATEMENT_COUNT 0); its count is its first statement's, if any.
+        const stmt = await execute(sql, binds, 0);
+        const changed = Number(stmt.getNumUpdatedRows?.());
+        return Number.isFinite(changed) && stmt.getNumUpdatedRows?.() !== undefined ? changed : null;
+      },
+      async commit() {
+        await execute('COMMIT');
+      },
+    }),
     async close() {
+      if (writable) {
+        await quietly(() => Promise.race([execute('ROLLBACK'), sleep(5000)]));
+      }
       await quietly(() => driver.release());
     },
   };
@@ -651,7 +769,7 @@ const mssqlTypes = () => require('mssql');
  * SQL Server: the run's own pool of one, `requestTimeout`, the statement in a
  * transaction that is always rolled back; its rows streamed to the cap.
  */
-async function mssqlSession(driver: any): Promise<SqlSession> {
+async function mssqlSession(driver: any, writable: boolean): Promise<SqlSession> {
   const pool = await driver.initialConnectPromise;
   const transaction = pool.transaction();
   try {
@@ -661,6 +779,48 @@ async function mssqlSession(driver: any): Promise<SqlSession> {
     throw e;
   }
   let request: any = null;
+  // SQL Server rolled the transaction back itself (a statement's ROLLBACK, XACT_ABORT): the connection is gone from the run.
+  let ended = false;
+  if (writable) {
+    transaction.on('rollback', (aborted: boolean) => {
+      ended = ended || aborted;
+    });
+  }
+  let committed = false;
+  /**
+   * A step's statement or call, on the run's transaction: its rows read
+   * past, its counts summed. Error 266, the transaction count changed by a
+   * BEGIN or COMMIT TRAN inside sp_executesql (where values bind), is the
+   * statement acting on the transaction as it would in a batch, not a failure.
+   */
+  const stepRequest = (send: (req: any) => void, tolerate266: boolean) => new Promise<number | null>((resolve, reject) => {
+    if (ended) {
+      reject(new Error('SQL Server rolled back the run\'s transaction before this step: a statement ended it'));
+      return;
+    }
+    const counts: number[] = [];
+    const errors: any[] = [];
+    request = transaction.request();
+    request.stream = true;
+    request.on('rowsaffected', (n: number) => counts.push(n));
+    request.on('error', (e: any) => errors.push(e));
+    request.on('done', () => {
+      const failed = errors.find((e) => !(tolerate266 && e?.number === 266));
+      if (failed) {
+        reject(failed);
+      } else {
+        resolve(sumOf(counts));
+      }
+    });
+    send(request);
+  });
+  /** After a step: in a transaction again, should a statement's own COMMIT have ended the run's. */
+  const stillInTransaction = async () => {
+    if (ended) {
+      throw new Error('A statement of the step rolled back the run\'s transaction: SQL Server ended it, and everything before it was undone');
+    }
+    await transaction.request().batch('IF @@TRANCOUNT = 0 BEGIN TRANSACTION');
+  };
   return {
     run(sql, rows, binds = []) {
       return new Promise<void>((resolve, reject) => {
@@ -776,9 +936,58 @@ async function mssqlSession(driver: any): Promise<SqlSession> {
     async cancel() {
       await quietly(() => request?.cancel());
     },
+    ...(!writable ? {} : {
+      async step(sql: string, binds: SqlBind[]) {
+        const types = mssqlTypes();
+        const changed = await stepRequest((req) => {
+          for (const bind of binds) {
+            req.input(bind.id, bind.type === 'boolean' ? types.Bit : types.NVarChar(types.MAX), bind.value);
+          }
+          // Without values, a batch: the text runs whole, as SQL Server runs one. With them, sp_executesql.
+          if (binds.length) {
+            req.query(sql);
+          } else {
+            req.batch(sql);
+          }
+        }, binds.length > 0);
+        await stillInTransaction();
+        return changed;
+      },
+      async callStep(this: SqlSession, call: ProcedureCall, parts: string[]) {
+        const types = mssqlTypes();
+        const { catalog, schema, name } = mssqlName(parts);
+        const lookup = transaction.request();
+        lookup.input('schema', types.NVarChar(128), schema);
+        lookup.input('name', types.NVarChar(128), name);
+        lookup.input('catalog', types.NVarChar(128), catalog);
+        const plan = planMssql(call, parts, (await lookup.query(MSSQL_CATALOGUE)).recordset ?? []);
+        if (plan.kind === 'sql') {
+          await this.step!(plan.sql, plan.binds);
+          return;
+        }
+        await stepRequest((req) => {
+          for (const input of plan.inputs) {
+            req.input(input.name, input.bit ? types.Bit : types.NVarChar(types.MAX), input.value);
+          }
+          for (const output of plan.outputs) {
+            req.output(output, types.NVarChar(types.MAX));
+          }
+          req.execute(plan.procedure);
+        }, false);
+        await stillInTransaction();
+      },
+      async commit() {
+        // What the statements left open (a BEGIN TRAN without its COMMIT) commits with the run's.
+        await transaction.request().batch('WHILE @@TRANCOUNT > 1 COMMIT TRANSACTION');
+        await transaction.commit();
+        committed = true;
+      },
+    }),
     async close() {
       // Closing the pool drops the connection, and SQL Server rolls back whatever is left.
-      await quietly(() => Promise.race([transaction.rollback(), sleep(5000)]));
+      if (!committed && !ended) {
+        await quietly(() => Promise.race([transaction.rollback(), sleep(5000)]));
+      }
       await quietly(() => driver.release());
     },
   };
@@ -792,18 +1001,24 @@ const ORACLE_FETCH = 100;
  * transaction, the rows read from a result set to the cap (Cube's driver has
  * no stream, and caps every query at 100,000 rows in memory).
  */
-async function oracleSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
+async function oracleSession(driver: any, caps: SqlCaps, writable: boolean): Promise<SqlSession> {
   const { db } = driver;
   const conn = await driver.pool._factory.create();
   try {
     conn.callTimeout = caps.timeoutMs;
     // UTC, as every run's session is: a zoneless date and time is read so against an instant.
     await conn.execute('ALTER SESSION SET TIME_ZONE = \'UTC\'');
-    await conn.execute('SET TRANSACTION READ ONLY');
+    if (!writable) {
+      await conn.execute('SET TRANSACTION READ ONLY');
+    }
   } catch (e) {
     await quietly(() => conn.close());
     throw e;
   }
+  /** Named `:p1`: text (a number or a date converted in the SQL), a boolean as BOOLEAN. */
+  const bound = (binds: SqlBind[]) => Object.fromEntries(binds.map((b) => [b.id, {
+    dir: db.BIND_IN, type: b.type === 'boolean' ? db.DB_TYPE_BOOLEAN : db.STRING, val: b.value,
+  }]));
   return {
     unbindable(binds) {
       // A boolean binds into SQL only from Oracle Database 23ai, whose SQL has BOOLEAN.
@@ -911,6 +1126,43 @@ async function oracleSession(driver: any, caps: SqlCaps): Promise<SqlSession> {
     async cancel() {
       await quietly(() => conn.break());
     },
+    ...(!writable ? {} : {
+      async step(sql: string, binds: SqlBind[]) {
+        // A statement, or a PL/SQL block, whole; a result set it opens is closed unread.
+        const result = await conn.execute(sql, bound(binds), { autoCommit: false, resultSet: true });
+        await quietly(() => result.resultSet?.close());
+        return typeof result.rowsAffected === 'number' ? result.rowsAffected : null;
+      },
+      async callStep(call: ProcedureCall, parts: string[]) {
+        const { owner, name } = oracleName(parts);
+        const named = { owner, name };
+        const asObjects = { outFormat: db.OUT_FORMAT_OBJECT };
+        const kind = (await conn.execute(ORACLE_KIND, named, asObjects)).rows?.[0]?.OBJECT_TYPE ?? null;
+        const found = kind ? (await conn.execute(ORACLE_ARGUMENTS, named, asObjects)).rows ?? [] : [];
+        const plan = planOracle(call, parts, kind, found);
+        // In PL/SQL a Boolean binds on every version; Spotfire's long text as a CLOB.
+        const typeOf = (b: SqlBind) => {
+          if (b.type === 'boolean') {
+            return db.DB_TYPE_BOOLEAN;
+          }
+          return plan.lobs.has(b.id) ? db.CLOB : db.STRING;
+        };
+        const values: Record<string, unknown> = Object.fromEntries(plan.binds.map((b) => [b.id, { dir: db.BIND_IN, type: typeOf(b), val: b.value }]));
+        plan.cursors.forEach((c) => {
+          values[c] = { dir: db.BIND_OUT, type: db.CURSOR };
+        });
+        plan.outs.forEach((o) => {
+          values[o] = { dir: db.BIND_OUT, type: db.STRING, maxSize: 32767 };
+        });
+        const result = await conn.execute(plan.sql, values, { autoCommit: false });
+        // Its cursors, and any result it returned implicitly, closed unread.
+        const sets: any[] = [...plan.cursors.map((c) => result.outBinds?.[c]).filter(Boolean), ...(result.implicitResults ?? [])];
+        await Promise.all(sets.map((set) => quietly(() => set.close())));
+      },
+      async commit() {
+        await conn.commit();
+      },
+    }),
     async close() {
       await quietly(() => conn.rollback());
       await quietly(() => conn.close());
@@ -1406,11 +1658,16 @@ async function hiveSession(driver: HiveDriver, caps: SqlCaps): Promise<SqlSessio
  * `requestTimeout`, its connection's); its rows read a batch at a time. A
  * cancel runs on a thread of the JVM's own, at once.
  */
-async function jdbcSession(driver: JdbcDriver, caps: SqlCaps, dialect: 'db2' | 'teradata' | 'tdv'): Promise<SqlSession> {
+async function jdbcSession(driver: JdbcDriver, caps: SqlCaps, dialect: 'db2' | 'teradata' | 'tdv', writable: boolean): Promise<SqlSession> {
   let connection;
   try {
     connection = await driver.openConnection();
+    if (writable) {
+      // A linked run's transaction: a statement's own COMMIT leaves the next in one too.
+      await connection.autoCommit(false);
+    }
   } catch (e) {
+    await quietly(() => connection?.close());
     await quietly(() => driver.release());
     throw e;
   }
@@ -1439,11 +1696,18 @@ async function jdbcSession(driver: JdbcDriver, caps: SqlCaps, dialect: 'db2' | '
     },
     async close() {
       await quietly(() => statement?.close());
+      if (writable) {
+        await quietly(() => open.rollback());
+      }
       await quietly(() => open.close());
       // Its CA's file goes with it.
       await quietly(() => driver.release());
     },
   };
+  if (writable) {
+    session.step = (sql, binds) => open.update(sql, binds.map((b) => ({ type: b.type, value: b.value })), seconds);
+    session.commit = () => open.commit();
+  }
   if (dialect === 'tdv') {
     // TDV calls a procedure that returns a cursor in a FROM.
     session.call = async (call, parts, rows) => {
@@ -1555,21 +1819,27 @@ export function openSession(
   driver: any,
   caps: SqlCaps,
   refuse: Refuse,
+  options: SessionOptions = {},
 ): Promise<SqlSession> {
+  const writable = options.writable === true;
+  if (writable && !['postgres', 'redshift', 'mysql', 'snowflake', 'mssql', 'oracle', 'db2'].includes(dialect)) {
+    // Every other session is read-only, whatever it is asked: `linked.ts` refuses a linked run on it before this.
+    return Promise.reject(new Error(`xcube has no writable session on ${dialect}`));
+  }
   switch (dialect) {
     case 'postgres':
     case 'redshift':
-      return pgSession(driver, dialect, caps);
+      return pgSession(driver, dialect, caps, writable);
     case 'mysql':
-      return mysqlSession(driver, caps);
+      return mysqlSession(driver, caps, writable);
     case 'snowflake':
-      return snowflakeSession(driver, caps);
+      return snowflakeSession(driver, caps, writable);
     case 'bigquery':
       return bigquerySession(driver, caps, refuse);
     case 'mssql':
-      return mssqlSession(driver);
+      return mssqlSession(driver, writable);
     case 'oracle':
-      return oracleSession(driver, caps);
+      return oracleSession(driver, caps, writable);
     case 'dremio':
       return dremioSession(driver);
     case 'clickhouse':
@@ -1589,7 +1859,7 @@ export function openSession(
     case 'db2':
     case 'teradata':
     case 'tdv':
-      return jdbcSession(driver, caps, dialect);
+      return jdbcSession(driver, caps, dialect, writable);
     default:
       return unknownDialect(dialect);
   }

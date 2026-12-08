@@ -48,7 +48,7 @@ describe('their jars (R2)', () => {
     resetJdbcDrivers(readJdbcDrivers(undefined));
     for (const type of ['teradata', 'tdv']) {
       expect(driverAvailability()).toContainEqual({
-        type, available: false, reason: `No driver jar is mounted for ${type}: this deployment sets no XCUBE_JDBC_DRIVERS_DIR`,
+        type, available: false, reason: `No driver jar is mounted for ${type}: this deployment sets no XCUBE_JDBC_DRIVERS_DIR`, linkedRun: false,
       });
     }
   });

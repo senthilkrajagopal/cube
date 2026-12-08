@@ -167,6 +167,57 @@ public final class Run {
     return out.append(']').toString();
   }
 
+  /**
+   * Executes one statement for what it changes (a linked run's step): sent
+   * whole, its `?` bound as `execute` binds them, every result it answers
+   * read past and dropped. Answers the rows it changed, all its update counts
+   * together, or -1 where it reported none: as decimal text, which crosses the
+   * bridge whatever its size.
+   */
+  public String update(String sql, String[] types, String[] values, int timeoutS) throws SQLException {
+    PreparedStatement s = connection.prepareStatement(sql);
+    statement = s;
+    try {
+      if (cancelled) {
+        throw new SQLException("The statement was cancelled before it ran", "57014");
+      }
+      if (timeoutS > 0) {
+        try {
+          s.setQueryTimeout(timeoutS);
+        } catch (SQLException e) {
+          // The connection's own limit, and xcube's clock, stop it.
+        }
+      }
+      for (int i = 0; i < types.length; i++) {
+        if ("boolean".equals(types[i])) {
+          s.setBoolean(i + 1, Boolean.parseBoolean(values[i]));
+        } else {
+          s.setString(i + 1, values[i]);
+        }
+      }
+      long changed = -1;
+      boolean isRows = s.execute();
+      for (;;) {
+        if (isRows) {
+          ResultSet dropped = s.getResultSet();
+          if (dropped != null) {
+            dropped.close();
+          }
+        } else {
+          int count = s.getUpdateCount();
+          if (count == -1) {
+            break;
+          }
+          changed = Math.max(0, changed) + count;
+        }
+        isRows = s.getMoreResults();
+      }
+      return Long.toString(changed);
+    } finally {
+      close();
+    }
+  }
+
   private static int safeScale(ResultSetMetaData meta, int i) {
     try {
       return meta.getScale(i);

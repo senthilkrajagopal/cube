@@ -266,6 +266,63 @@ export class JdbcConnection {
     }
   }
 
+  /**
+   * Executes one statement for what it changes (a linked run's step), sent
+   * whole, every result it answers dropped: the rows it changed, or `null`
+   * where it reported none. A cancel stops it as it stops a query.
+   */
+  public async update(sql: string, binds: JdbcBind[], timeoutS: number): Promise<number | null> {
+    if (this.closed || this.broken) {
+      throw this.broken ?? new JdbcError('The connection was closed', 'closed');
+    }
+    const run = this.java.newInstanceSync('xcube.jdbc.Run', this.connection);
+    const statement = new JdbcStatement(this.java, run, this);
+    this.running = statement;
+    try {
+      const changed = Number(await inTurn(() => run.updateP(
+        sql,
+        this.java.newArray('java.lang.String', binds.map((b) => b.type)),
+        this.java.newArray('java.lang.String', binds.map((b) => String(b.value))),
+        Math.max(0, Math.ceil(timeoutS)),
+      )));
+      return changed < 0 ? null : changed;
+    } catch (e) {
+      throw this.failed(e, 'query');
+    } finally {
+      this.running = null;
+    }
+  }
+
+  /** Autocommit off, for a linked run's transaction, or on again. */
+  public async autoCommit(on: boolean): Promise<void> {
+    try {
+      await inTurn(() => this.java.callStaticMethodP('xcube.jdbc.Jdbc', 'autoCommit', this.connection, on));
+    } catch (e) {
+      throw this.failed(e, 'query');
+    }
+  }
+
+  /** Commits the connection's transaction. */
+  public async commit(): Promise<void> {
+    try {
+      await inTurn(() => this.java.callStaticMethodP('xcube.jdbc.Jdbc', 'commit', this.connection));
+    } catch (e) {
+      throw this.failed(e, 'query');
+    }
+  }
+
+  /** Rolls back the connection's transaction; never throws. */
+  public async rollback(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    try {
+      await inTurn(() => this.java.callStaticMethodP('xcube.jdbc.Jdbc', 'rollback', this.connection));
+    } catch {
+      // Closing the connection ends it anyway.
+    }
+  }
+
   /** A statement's every row, as objects by column: Cube's queries'. */
   public async all(sql: string, binds: JdbcBind[], timeoutS: number): Promise<{ columns: string[]; rows: unknown[][] }> {
     const statement = await this.execute(sql, binds, timeoutS, 10000);

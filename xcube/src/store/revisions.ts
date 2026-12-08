@@ -184,6 +184,10 @@ export interface StoredConnection {
   revisions: Record<string, string>;
   /** The procedures a run may call on it, by their exact names (`sql/procedures.ts`). */
   procedures: string[];
+  /** Whether a linked run may change the database through it (`sql/linked.ts`). */
+  allowUpdates: boolean;
+  /** The step texts a linked run may run on it, by their SHA-256 (`sql/linked.ts`). */
+  updates: string[];
   version: number;
   updatedAt: Date;
 }
@@ -281,7 +285,7 @@ export interface RevisionStore {
    * may refuse it by throwing.
    */
   putConnection(
-    connection: Omit<StoredConnection, 'version' | 'updatedAt' | 'procedures'> & { procedures?: string[] },
+    connection: Omit<StoredConnection, 'version' | 'updatedAt' | 'procedures' | 'allowUpdates' | 'updates'> & { procedures?: string[]; allowUpdates?: boolean; updates?: string[] },
     guard?: (connections: StoredConnection[]) => Promise<void>,
   ): Promise<StoredConnection>;
   /**
@@ -705,6 +709,8 @@ export class PgRevisionStore implements RevisionStore {
       sealed: row.sealed,
       revisions: row.revisions,
       procedures: row.procedures ?? [],
+      allowUpdates: row.allow_updates === true,
+      updates: row.updates ?? [],
       version: versionOf(row.version),
       updatedAt: new Date(row.updated_at),
     };
@@ -719,7 +725,7 @@ export class PgRevisionStore implements RevisionStore {
   }
 
   public async putConnection(
-    c: Omit<StoredConnection, 'version' | 'updatedAt' | 'procedures'> & { procedures?: string[] },
+    c: Omit<StoredConnection, 'version' | 'updatedAt' | 'procedures' | 'allowUpdates' | 'updates'> & { procedures?: string[]; allowUpdates?: boolean; updates?: string[] },
     guard?: (connections: StoredConnection[]) => Promise<void>,
   ): Promise<StoredConnection> {
     const { s } = this;
@@ -732,16 +738,17 @@ export class PgRevisionStore implements RevisionStore {
         await guard(rows.map((row) => this.connectionOf(row)));
       }
       const { rows: [row] } = await client.query(
-        `INSERT INTO ${s}.connections (model, name, folder_id, driver, auth_method, fields, sealed, revisions, procedures, version)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, nextval('${s}.connection_versions'))
+        `INSERT INTO ${s}.connections (model, name, folder_id, driver, auth_method, fields, sealed, revisions, procedures, allow_updates, updates, version)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11::jsonb, nextval('${s}.connection_versions'))
          ON CONFLICT (model, name) DO UPDATE SET
            folder_id = EXCLUDED.folder_id, driver = EXCLUDED.driver, auth_method = EXCLUDED.auth_method,
            fields = EXCLUDED.fields, sealed = EXCLUDED.sealed, revisions = EXCLUDED.revisions,
-           procedures = EXCLUDED.procedures, version = EXCLUDED.version, updated_at = now()
+           procedures = EXCLUDED.procedures, allow_updates = EXCLUDED.allow_updates, updates = EXCLUDED.updates,
+           version = EXCLUDED.version, updated_at = now()
          RETURNING *`,
         [
           c.model, c.name, c.folderId, c.driver, c.authMethod, JSON.stringify(c.fields), JSON.stringify(c.sealed), JSON.stringify(c.revisions),
-          JSON.stringify(c.procedures ?? []),
+          JSON.stringify(c.procedures ?? []), c.allowUpdates === true, JSON.stringify(c.updates ?? []),
         ]
       );
       const stored = this.connectionOf(row);

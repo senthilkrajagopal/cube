@@ -13,7 +13,8 @@
  * - Without TLS: the user and password encrypted (`securityMechanism=9`,
  *   AES), never sent in clear. A server that refuses encrypted credentials
  *   fails the connection test with the driver's words.
- * - Always `readOnly`, the server's own messages, and the login timeout.
+ * - `readOnly`, but on a linked run's connection (`writable`, `sql/linked.ts`);
+ *   the server's own messages, and the login timeout.
  */
 import { jdbcPlaceholders, lexedKinds } from '../sql/classify';
 import {
@@ -31,6 +32,8 @@ export interface Db2Config {
   connectTimeoutMs?: number;
   queryTimeout?: number;
   maxPoolSize?: number;
+  /** A linked run's own connection: not read-only (`sql/linked.ts`). */
+  writable?: boolean;
 }
 
 /**
@@ -43,7 +46,7 @@ export function db2Target(config: Db2Config, caFile: string | null): Pick<JdbcTa
   const properties: Record<string, string> = {
     user: config.user ?? '',
     password: config.password ?? '',
-    readOnly: 'true',
+    readOnly: config.writable === true ? 'false' : 'true',
     // The server's own words for an error, not only its SQLCODE.
     retrieveMessagesFromServerOnGetMessage: 'true',
     loginTimeout: String(connectS),
@@ -161,7 +164,7 @@ export function makeDb2Driver(config: Record<string, unknown>): JdbcDriver {
   try {
     const target: JdbcTarget = {
       ...db2Target(c, ca?.file ?? null),
-      readOnly: true,
+      readOnly: c.writable !== true,
       files: ca ? [ca.file] : [],
       connectTimeoutMs: c.connectTimeoutMs,
       queryTimeoutS: c.queryTimeout,

@@ -99,6 +99,10 @@ In both modes:
     14 refuses to start on a schema at 14.
   - **Schema version 15** adds each connection's allowed `procedures`. It is
     additive: an xcube at 14 runs on it, and calls no procedures.
+  - **Schema version 16** adds each connection's `allowUpdates` and
+    `updates` (linked runs). It is additive: an xcube at 14 or 15 runs on it,
+    and runs no linked run. A connection such an xcube stores keeps the
+    `allowUpdates` and `updates` it had.
 - **Following.** Every process (API instances and the refresh worker)
   listens for `NOTIFY xcube_revision`, re-reads on each reconnect, and polls
   as a backstop. It compiles a new revision before switching to it; until
@@ -1304,6 +1308,19 @@ connector does on a read; on Hive and Spark a user's own UDFs, and views
 a UDF someone created; on Db2 a function that modifies data (a login with
 `SELECT` only, and `EXECUTE` on `SYSPROC.ADMIN_CMD` revoked).
 
+**A connection that allows updates loses that guarantee.** A linked run
+(`POST …/connections/{name}/linked-run`) runs its steps with the data
+source's own login, so the database administrator gives that login the write
+grants the steps use. Once it holds them, no run on the connection has a
+SELECT-only login under it. Every run but the linked run keeps every layer
+above, but on SQL Server and Snowflake the layers then rest on the check
+alone, as they do on Dremio and Hive, which have no linked run, wherever their
+login can write. On PostgreSQL, Redshift, MySQL and Oracle a read-only
+transaction still stands under the check, and on Db2 the run's read-only
+connection does. Cube's own
+queries on that data source go through Cube's driver, not the SQL runner's
+layers, so a model's own SQL there runs with those grants too.
+
 **Caps per run**, sent with each run (R50's by default):
 - **Rows** (`maxRows`, 10,000; at most 100,000): read as they come, one past
   the cap, and no further. Oracle's are read from a result set 100 at a time,
@@ -1795,7 +1812,20 @@ Stores a model's data source:
   takes a longer path), each part 1 to 128 characters with no quote,
   bracket, backslash or control character. At most 10,000. It is the
   allow-list `POST …/connections/{name}/procedure` checks, so it belongs to
-  whoever may edit the data source, never to a run.
+  whoever may edit the data source, never to a run. A linked run's
+  procedure steps, and a procedure as its read, must be on it too.
+- **`allowUpdates`** (optional; `false` when left out) lets a linked run
+  (`POST …/connections/{name}/linked-run`) change the database through the
+  connection's own login. Only the linked run reads it: the SQL runner,
+  exports, describes and procedure runs stay read-only as before (see "A
+  connection that allows updates loses that guarantee" under SQL runner).
+  `true` on a driver without a linked run (`GET …/drivers`, `linkedRun`) is
+  `400 invalid_connection`, with a problem naming `allowUpdates`.
+- **`updates`** (optional; none when left out) are the step texts a linked
+  run may run: each the lowercase hex SHA-256 of a step's `sql` exactly as
+  the run sends it (UTF-8, its `{{name}}` placeholders unbound). At most
+  10,000, without repeats. Like `procedures`, it belongs to whoever may edit
+  the data source, never to a run.
 - **Checks.** It is taken only when its fields are the driver's and auth
   method's, every required one is there, and every secret opens for its
   target. Nothing connects: that is the test route's job.
@@ -2133,6 +2163,87 @@ streams a table (`src/sql/procedures.ts`):
   6 hours), and is cancelled by its `runId` (`POST …/sql/cancel`) or when the
   client goes away.
 
+#### `POST …/connections/{name}/linked-run`
+
+A load that changes the database, as a Spotfire information link's pre- and
+post-updates do (wechart's C13, `src/sql/linked.ts`). On one connection of
+its own and in one transaction that isn't read-only, it runs the `before`
+steps in order, then the read, streamed as the export route streams its rows,
+then the `after` steps in order, then commits:
+
+```json
+{ "runId": "<uuid>",
+  "before": [{ "sql": "INSERT INTO picks VALUES ({{id}}, {{who}})", "parameters": { "id": { "type": "number", "value": "7" }, "who": { "type": "text", "value": "ann" } } },
+             { "procedure": "dbo.PREPARE", "arguments": [{ "name": "ids", "type": "number", "value": ["1", "2"] }], "each": ["ids"] }],
+  "read": { "sql": "SELECT * FROM picks WHERE id IN ({{ids}})", "parameters": { "ids": { "type": "number", "value": ["7"] } } },
+  "after": [{ "sql": "DELETE FROM picks WHERE id = {{id}}", "parameters": { "id": { "type": "number", "value": "7" } } }],
+  "timeoutMs": 1800000 }
+```
+
+- **The read** is the export route's statement (`sql`, `parameters`) or
+  table (`catalog`, `schema`, `table`, `columns`) form, or the procedure
+  route's (`procedure`, `arguments`). It keeps the SQL runner's check (one
+  statement, a SELECT), and runs in the run's transaction.
+- **A step** (at most 100 before and 100 after) is SQL, `{ sql, parameters }`,
+  or a procedure's call, `{ procedure, arguments, each? }`.
+  - SQL is sent whole, never split, and isn't checked: one step may be a
+    T-SQL batch with `BEGIN … END` blocks, or a PL/SQL block. Its `{{name}}`
+    are bound as a SQL run binds them, lists included. Without values,
+    PostgreSQL and Redshift run it by the simple protocol, so it may hold
+    several statements, and SQL Server runs it as a batch. MySQL runs one
+    statement per step.
+  - A procedure is called as the procedure route calls one, on PostgreSQL
+    (a procedure by `CALL`, without OUT arguments, or a function), SQL
+    Server, MySQL and Oracle. It needs no result set, and any it answers are
+    read past and dropped. `each` names the list arguments that make it run
+    once per value. Lists of different lengths follow Spotfire's rule: a list
+    of one value is repeated, and a shorter one is padded with null. An empty
+    list is `400 invalid_arguments` (`reason: empty_list`), as is a list
+    `each` doesn't name. A step makes at most 10,000 calls.
+  - A statement's own `BEGIN TRAN`, `COMMIT` or `ROLLBACK` acts as the
+    database makes it act. Each database keeps the run's statements after a
+    step's own `COMMIT` in a transaction, as with autocommit off: PostgreSQL
+    and Redshift begin one again (with a warning where one is open), SQL
+    Server begins one where `@@TRANCOUNT` is 0, and MySQL, Oracle, Snowflake
+    and Db2 have autocommit off. On SQL Server a step with values runs in
+    `sp_executesql`: a `BEGIN TRAN` or `COMMIT TRAN` there changes the
+    transaction count, and the error SQL Server raises for that (266) isn't
+    a failure. A `#temp` table such a step makes is dropped as the call ends,
+    so make one in a step without values. A step's own `ROLLBACK` on SQL
+    Server ends the run's transaction, and the run fails.
+- **Refused before anything connects**, in this order:
+  `404 unknown_connection`; `400 linked_run_unsupported` (`reason`: the
+  driver) on a driver without a linked run (`GET …/drivers`, `linkedRun`);
+  `403 updates_off` where the connection's `allowUpdates` isn't `true`;
+  `403 update_not_allowed` for a SQL step whose hash isn't on its `updates`,
+  and `403 procedure_not_allowed` for a procedure step not on its
+  `procedures`; then the read's and steps' own refusals (`not_read_only`,
+  `not_select`, `invalid_parameters`, `invalid_arguments`,
+  `procedure_unsupported`, …). Every refusal and failure names its `part`
+  (`before`, `read`, `after`, or `commit`) and `index` (the step's place in
+  its part, from 0; the read's is 0, the commit's `null`).
+- **The answer** is NDJSON, as an export's. Its `end` line is written only
+  after the commit, and adds what each step changed:
+  `{"end":{"rows","durationMs","steps":[{"part","index","rowsAffected"}]}}`.
+  `rowsAffected` is the database's count, all of a step's statements
+  together. It is `null` where the database reports none: a procedure step,
+  and a statement PostgreSQL tags SELECT (`CREATE TABLE … AS` among them).
+- **Failure.** Any failure, cancel, timeout or disconnect rolls back, and
+  nothing after it runs: a failed read runs no `after` step. Before the
+  first line it is answered as a SQL run's failure, `{ error, code, part,
+  index, … }`; after it, as the last line, `{"error":{"code","message",
+  "rows","part","index"}}`. The rows already streamed then have no `end`
+  line. What a statement committed itself stays committed: that is the
+  database's rule. Once the commit is sent, neither a cancel nor the time
+  cap stops it, so the answer says what the database did.
+- **It is a SQL run:** it counts among the instance's runs
+  (`XCUBE_MAX_SQL_RUNS`; `503 busy` before it connects), stops at
+  `timeoutMs` (30 minutes by default, at most 6 hours, the whole run), and is
+  cancelled by its `runId` (`POST …/sql/cancel`) or when the client goes
+  away. xcube never retries it. Its log names the model, connection, run id,
+  the steps it ran by part and index with their counts, and how it ended,
+  never its SQL or values.
+
 #### `POST …/cubestore/sql`
 
 The same, on Cube Store.
@@ -2172,8 +2283,11 @@ holding one; `waiting` those waiting for one.
 #### `GET …/drivers`
 
 The driver types a connection may use, for the client's catalog of what it
-can offer: `{ drivers: [{ type, available, reason? }] }`, in the order of
-`DRIVER_TYPES`. The same for every model. Each driver in the image is
+can offer: `{ drivers: [{ type, available, reason?, linkedRun }] }`, in the
+order of `DRIVER_TYPES`. `linkedRun` says whether xcube runs a linked run on
+the type (`POST …/connections/{name}/linked-run`), whether or not it is
+available here: `postgres`, `redshift`, `mysql`, `mssql`, `oracle`,
+`snowflake` and `db2`. The same for every model. Each driver in the image is
 available; a JDBC type (`teradata`, `db2`, `tdv`) only where its vendor's jar is mounted
 (`XCUBE_JDBC_DRIVERS_DIR`), with a `reason` naming the type and directory
 where it isn't:

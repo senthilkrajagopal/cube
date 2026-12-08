@@ -56,9 +56,11 @@ describe('admin routes', () => {
       expect(ok.body.drivers.filter((d: any) => !jdbc.includes(d.type)).every((d: any) => d.available === true && d.reason === undefined)).toBe(true);
       for (const type of jdbc) {
         expect(ok.body.drivers.find((d: any) => d.type === type)).toEqual({
-          type, available: false, reason: `No driver jar is mounted for ${type}: this deployment sets no XCUBE_JDBC_DRIVERS_DIR`,
+          type, available: false, reason: `No driver jar is mounted for ${type}: this deployment sets no XCUBE_JDBC_DRIVERS_DIR`, linkedRun: type === 'db2',
         });
       }
+      // The drivers a linked run runs on (wechart's C13), whether available here or not.
+      expect(ok.body.drivers.filter((d: any) => d.linkedRun).map((d: any) => d.type)).toEqual(['postgres', 'redshift', 'mysql', 'snowflake', 'mssql', 'oracle', 'db2']);
       await request(a).get('/cubejs-api/v1/semantic/models/Bad!/drivers').set('Authorization', `Bearer ${TOKEN}`).expect(400);
     } finally {
       resetJdbcDrivers();

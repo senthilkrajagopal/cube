@@ -22,6 +22,7 @@ import { withoutEnv } from './env';
 import { makeHiveDriver } from './hive';
 import { isJdbcType, jdbcUnavailable } from './jvm';
 import { makeTrinoDriver } from './trino';
+import { hasLinkedRun } from '../sql/linked';
 
 export const DRIVER_TYPES = [
   'postgres', 'redshift', 'mysql', 'snowflake', 'bigquery', 'mssql', 'oracle', 'dremio', 'duckdb', 'clickhouse', 'trino', 'athena', 'engine', 'hive', 'impala', 'db2', 'teradata', 'tdv',
@@ -819,17 +820,21 @@ export interface DriverAvailability {
   type: DriverType;
   available: boolean;
   reason?: string;
+  /** Whether xcube runs a linked run on it (`sql/linked.ts`), available here or not. */
+  linkedRun: boolean;
 }
 
 /**
  * Every driver type xcube takes, each marked available or not, for the
  * client's catalog of what it can offer (`GET …/drivers`): each driver in the
  * image is; a JDBC type is only with its vendor's jar mounted (`jvm.ts`).
+ * `linkedRun` says which of them a connection may allow updates on.
  */
 export function driverAvailability(): DriverAvailability[] {
   return DRIVER_TYPES.map((type) => {
     const reason = isJdbcType(type) ? jdbcUnavailable(type) : null;
-    return reason ? { type, available: false, reason } : { type, available: true };
+    const linkedRun = hasLinkedRun(type);
+    return reason ? { type, available: false, reason, linkedRun } : { type, available: true, linkedRun };
   });
 }
 

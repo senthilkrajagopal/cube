@@ -114,7 +114,7 @@ describe('Impala\'s connection (R3)', () => {
     expect(spec.auth.username.some((f) => f.secret)).toBe(false);
     expect(spec.auth.password.filter((f) => f.secret).map((f) => f.key)).toEqual(['password']);
     expect(spec.target).toEqual(['host', 'port', 'ssl', 'sslRejectUnauthorized', 'sslCa']);
-    expect(driverAvailability()).toContainEqual({ type: 'impala', available: true });
+    expect(driverAvailability()).toContainEqual({ type: 'impala', available: true, linkedRun: false });
   });
 
   test('its config: port 21050, TLS checked by default, NOSASL for `none`, SASL PLAIN otherwise', () => {

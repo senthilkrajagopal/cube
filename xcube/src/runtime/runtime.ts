@@ -42,10 +42,17 @@ import { CalculationError, planCalculations, type CalcPlan } from '../calcs/requ
 import { SqlRunError, type SessionDialect, type SqlAnswer } from '../sql/runner';
 import { EXPORT_ROWS, exportStatement, type ExportRows } from '../sql/export';
 import type { SqlParameter } from '../sql/parameters';
-import { procedureFailure, SqlRuns, type SqlRunRequest, type SqlTarget } from '../sql/runs';
 import {
-  allowedParts, checkProcedureList, PROCEDURE_DIALECTS, ProcedureError, type ProcedureCall,
+  procedureFailure, SqlRuns, type LinkedAnswer, type LinkedStepPlan, type SqlRunRequest, type SqlTarget,
+} from '../sql/runs';
+import {
+  allowedParts, checkProcedureList, PROCEDURE_DIALECTS, ProcedureError, redactedCall, type ProcedureCall,
 } from '../sql/procedures';
+import {
+  checkUpdateList, expandEach, hasLinkedRun, LinkedRunRefusal, STEP_PROCEDURE_DIALECTS, stepHash, type StepArgument,
+} from '../sql/linked';
+import { bindParameters } from '../sql/parameters';
+import { ParameterError, redactSql, SqlRefusal, type SqlDialect } from '../sql/classify';
 import { createListenClient, createPool, type Logger } from '../store/db';
 import { PgOpsStore, type RefreshTick } from '../store/ops';
 import { migrate } from '../store/migrate';
@@ -505,6 +512,15 @@ export interface RuntimeDependencies {
  * request to one compiled revision, and retires replaced ones after a grace
  * period. Nothing on the query path reads the database.
  */
+/** A linked run's step as the client sends it: SQL, or a procedure's call, `each` naming its list arguments. */
+export interface LinkedStepInput {
+  sql?: string;
+  parameters?: Record<string, SqlParameter>;
+  procedure?: string;
+  arguments?: StepArgument[];
+  each?: string[];
+}
+
 export class XcubeRuntime {
   public readonly instanceId = `${os.hostname()}/${process.pid}/${crypto.randomBytes(3).toString('hex')}`;
 
@@ -1940,7 +1956,14 @@ export class XcubeRuntime {
   public async putConnection(
     model: string,
     name: string,
-    body: ConnectionInput & { folderId: string; revisions?: Record<string, string>; procedures?: string[]; baseVersion: number | null },
+    body: ConnectionInput & {
+      folderId: string;
+      revisions?: Record<string, string>;
+      procedures?: string[];
+      allowUpdates?: boolean;
+      updates?: string[];
+      baseVersion: number | null;
+    },
   ) {
     const store = this.requireStore();
     const problem = checkDataSourceName(name);
@@ -1948,13 +1971,21 @@ export class XcubeRuntime {
       throw new ConnectionError(problem);
     }
     let procedures: string[];
+    let updates: string[];
     try {
       procedures = checkProcedureList(body.procedures);
-    } catch (e) {
-      throw e instanceof ProcedureError ? new ConnectionError(e.message) : e;
+      updates = checkUpdateList(body.updates);
+    } catch (e: any) {
+      throw e instanceof ProcedureError || e instanceof LinkedRunRefusal ? new ConnectionError(e.message) : e;
     }
     XcubeRuntime.checkDefault(name, body.folderId);
     const { driver, fields } = this.connections.check(body);
+    const allowUpdates = body.allowUpdates === true;
+    if (allowUpdates && !hasLinkedRun(driver)) {
+      throw new ConnectionError(`A ${driver} data source can't allow updates`, [
+        `allowUpdates: xcube has no linked run on ${driver} (GET …/drivers says which drivers have one)`,
+      ]);
+    }
     // A JDBC type whose vendor jar isn't mounted here: 503, `driver_unavailable`.
     assertJdbcAvailable(driver);
     const stored = await store.putConnection({
@@ -1967,6 +1998,8 @@ export class XcubeRuntime {
       sealed: body.sealed ?? {},
       revisions: body.revisions ?? {},
       procedures,
+      allowUpdates,
+      updates,
     }, async (connections) => {
       const folders = await store.folders(model);
       if (body.folderId !== ROOT && !folders.some((f) => f.id === body.folderId)) {
@@ -2007,6 +2040,8 @@ export class XcubeRuntime {
       secrets: Object.keys(c.sealed).sort(),
       revisions: c.revisions,
       procedures: c.procedures,
+      allowUpdates: c.allowUpdates,
+      updates: c.updates,
       version: c.version,
       updatedAt: c.updatedAt.toISOString(),
     };
@@ -2193,6 +2228,130 @@ export class XcubeRuntime {
   }
 
   /**
+   * A linked run on a stored connection (`sql/linked.ts`): its steps before
+   * the read, the read streamed as an export's, its steps after, and the
+   * commit, in one transaction. Refused before anything connects unless the
+   * driver has one, the connection allows updates, and every step is on its
+   * lists: a SQL step's text by its hash on `updates`, a procedure step's
+   * routine on `procedures`.
+   */
+  public async linkedRun(
+    model: string,
+    connection: string,
+    request: {
+      runId: string;
+      timeoutMs: number;
+      before: LinkedStepInput[];
+      read: { sql?: string; parameters?: Record<string, SqlParameter>; catalog?: string; schema?: string; table?: string; columns?: string[] } & Partial<ProcedureCall>;
+      after: LinkedStepInput[];
+    },
+    rows: ExportRows,
+  ): Promise<LinkedAnswer> {
+    const stored = (await this.requireStore().connections(model)).find((c) => c.name === connection);
+    if (!stored) {
+      throw new SqlRunError('unknown_connection', `No connection "${connection}"`);
+    }
+    if (!hasLinkedRun(stored.driver)) {
+      throw new SqlRunError(
+        'linked_run_unsupported',
+        `xcube has no linked run on ${stored.driver}: connection "${connection}" runs no step`,
+        null, null, null, null, null, stored.driver,
+      );
+    }
+    if (!stored.allowUpdates) {
+      throw new SqlRunError('updates_off', `Data source "${connection}" doesn't allow updates: a linked run changes the database, and its editors haven't allowed that`);
+    }
+    // Every step on its list before anything else of the run is read.
+    const allowed = (part: 'before' | 'after', steps: LinkedStepInput[]) => steps.map((step, index) => {
+      if (step.sql !== undefined) {
+        if (!stored.updates.includes(stepHash(step.sql))) {
+          throw new SqlRunError(
+            'update_not_allowed',
+            `Data source "${connection}" doesn't allow this step: its text isn't on the data source's updates`,
+          ).at(part, index);
+        }
+        return null;
+      }
+      try {
+        return allowedParts({ procedure: step.procedure!, arguments: [] }, stored.procedures);
+      } catch (e) {
+        throw e instanceof ProcedureError
+          ? new SqlRunError(e.code, e.message, null, 'call', null, null, null, e.reason).at(part, index)
+          : e;
+      }
+    });
+    const beforeParts = allowed('before', request.before);
+    const afterParts = allowed('after', request.after);
+
+    const { read } = request;
+    const run: SqlRunRequest = {
+      runId: request.runId,
+      sql: read.sql ?? '',
+      ...(read.parameters ? { parameters: read.parameters } : {}),
+      lists: true,
+      selectOnly: true,
+      timeoutMs: request.timeoutMs,
+      maxRows: EXPORT_ROWS,
+      maxBytes: Number.MAX_SAFE_INTEGER,
+    };
+    const target = await this.sqlTargetOf(model, { connection }, run, { writable: true });
+    const { dialect } = target;
+    if (read.procedure !== undefined) {
+      const call: ProcedureCall = { procedure: read.procedure, arguments: read.arguments ?? [] };
+      try {
+        if (!PROCEDURE_DIALECTS.has(dialect)) {
+          throw new ProcedureError('procedure_unsupported', `xcube calls procedures on Oracle, SQL Server, PostgreSQL and MySQL in a linked run; connection "${connection}" is ${dialect}`, dialect);
+        }
+        run.call = { call, parts: allowedParts(call, stored.procedures) };
+      } catch (e) {
+        throw e instanceof ProcedureError ? procedureFailure(e, call).at('read', 0) : e;
+      }
+    } else if (read.sql === undefined) {
+      run.sql = exportStatement(dialect, { catalog: read.catalog, schema: read.schema, table: read.table!, columns: read.columns });
+    }
+
+    const prepared = (part: 'before' | 'after', steps: LinkedStepInput[], parts: (string[] | null)[]): LinkedStepPlan[] => steps.map((step, index) => {
+      if (step.sql !== undefined) {
+        const redactedSql = redactSql(step.sql, dialect as SqlDialect);
+        // `{{name}}` bound as a SQL run binds it; text without one runs as it is.
+        if (step.parameters === undefined && !step.sql.includes('{{')) {
+          return { part, index, sql: { text: step.sql, binds: [] }, redactedSql };
+        }
+        try {
+          const bound = bindParameters(step.sql, dialect as SqlDialect, step.parameters ?? {}, { lists: true });
+          return { part, index, sql: { text: bound.sql, binds: bound.binds }, redactedSql };
+        } catch (e) {
+          if (e instanceof ParameterError) {
+            throw new SqlRunError('invalid_parameters', e.message, e.redactedSql, null, null, null, null, e.reason).at(part, index);
+          }
+          if (e instanceof SqlRefusal) {
+            throw new SqlRunError('invalid_parameters', `xcube can't find the step's parameters: ${e.message}`, e.redactedSql, null, null, null, null, 'unreadable_step')
+              .at(part, index);
+          }
+          throw e;
+        }
+      }
+      const redactedSql = redactedCall({ procedure: step.procedure!, arguments: (step.arguments ?? []).map((a) => ({ ...a, value: null })) });
+      try {
+        if (!STEP_PROCEDURE_DIALECTS.has(dialect)) {
+          throw new ProcedureError('procedure_unsupported', `xcube calls a step's procedure on Oracle, SQL Server, PostgreSQL and MySQL; connection "${connection}" is ${dialect}`, dialect);
+        }
+        return { part, index, calls: { parts: parts[index]!, calls: expandEach(step.procedure!, step.arguments ?? [], step.each) }, redactedSql };
+      } catch (e) {
+        throw e instanceof ProcedureError ? new SqlRunError(e.code, e.message, redactedSql, 'call', null, null, null, e.reason).at(part, index) : e;
+      }
+    });
+    const plan = {
+      runId: request.runId,
+      timeoutMs: request.timeoutMs,
+      before: prepared('before', request.before, beforeParts),
+      read: run,
+      after: prepared('after', request.after, afterParts),
+    };
+    return this.sqlRuns.linkedRun(model, target, plan, rows, () => rows.slow);
+  }
+
+  /**
    * A service context for browsing a data source an overlay brings, named as
    * its previews name it (`<folderId>__<name>`): pinned to the overlay's
    * version, as a preview of it is, so that its catalog is read on the
@@ -2230,7 +2389,12 @@ export class XcubeRuntime {
     return this.sqlRuns.stateHere(model, runId);
   }
 
-  protected async sqlTargetOf(model: string, on: { connection: string; overlay?: string } | { cubeStore: true }, request: SqlRunRequest): Promise<SqlTarget> {
+  protected async sqlTargetOf(
+    model: string,
+    on: { connection: string; overlay?: string } | { cubeStore: true },
+    request: SqlRunRequest,
+    options: { writable?: boolean } = {},
+  ): Promise<SqlTarget> {
     if ('cubeStore' in on) {
       const core = this.requireCore();
       if (!core.cubeStoreDriver) {
@@ -2279,6 +2443,10 @@ export class XcubeRuntime {
       // TDV's is its connection's requestTimeout.
       tdv: { queryTimeout: Math.ceil(request.timeoutMs / 1000) },
     }[found.driver] ?? {};
+    // A linked run's own connection: the one driver that opens read-only by its config opens writable (`db2.ts`).
+    if (options.writable && found.driver === 'db2') {
+      config.writable = true;
+    }
     return {
       dialect: (isDriverType(found.driver) ? DRIVERS[found.driver].cubeType : found.driver) as SessionDialect,
       label: on.overlay === undefined ? found.name : `overlay ${on.overlay}/${found.name}`,

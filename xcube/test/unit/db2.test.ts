@@ -89,7 +89,7 @@ describe('the mounted JDBC drivers (R2)', () => {
   test('with the directory unset, Db2 is unavailable, and so says the drivers route and every use of it (R2 test 1)', () => {
     resetJdbcDrivers(readJdbcDrivers(undefined));
     expect(driverAvailability()).toContainEqual({
-      type: 'db2', available: false, reason: 'No driver jar is mounted for db2: this deployment sets no XCUBE_JDBC_DRIVERS_DIR',
+      type: 'db2', available: false, reason: 'No driver jar is mounted for db2: this deployment sets no XCUBE_JDBC_DRIVERS_DIR', linkedRun: true,
     });
     expect(() => assertJdbcAvailable('db2')).toThrow(DriverUnavailableError);
     // Every other type is untouched.
@@ -111,7 +111,7 @@ describe('the mounted JDBC drivers (R2)', () => {
       provides: true,
     }]);
     resetJdbcDrivers(read);
-    expect(driverAvailability()).toContainEqual({ type: 'db2', available: true });
+    expect(driverAvailability()).toContainEqual({ type: 'db2', available: true, linkedRun: true });
   });
 
   test('a file that isn\'t a jar, or a jar without the class, leaves Db2 unavailable with a reason, never a failure (R2 test 4)', () => {

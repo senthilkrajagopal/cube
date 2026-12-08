@@ -5,6 +5,7 @@ import {
 import {
   bindParameters, DIALECT_NAMES, UNBOUND_DIALECTS, type SqlBind, type SqlParameter,
 } from './parameters';
+import type { LinkedPart } from './linked';
 import { ProcedureError, redactedCall, type ProcedureCall } from './procedures';
 import {
   DescribeUnsupported, describeWrapped, isTimeout, openSession, queryFailedReason, RowCollector, SqlRunError,
@@ -41,6 +42,38 @@ export interface SqlRunRequest extends SqlCaps {
    * answer no row (`describeWrapped`).
    */
   describe?: boolean;
+}
+
+/** A linked run's step, ready to run: SQL with its values bound, or a procedure's calls (`linked.ts`). */
+export interface LinkedStepPlan {
+  part: 'before' | 'after';
+  index: number;
+  /** The step's SQL as it runs, xcube's placeholders in its `{{name}}`s' places, and their binds. */
+  sql?: { text: string; binds: SqlBind[] };
+  /** A procedure step: the routine by its allowed parts, and its calls, one per value of what `each` names. */
+  calls?: { parts: string[]; calls: ProcedureCall[] };
+  /** What a failure answers of it, its values never among it. */
+  redactedSql: string | null;
+}
+
+/** A linked run: its steps before the read and after, and the read, a SQL run's request (a statement, or a call). */
+export interface LinkedRunPlan {
+  runId: string;
+  timeoutMs: number;
+  before: LinkedStepPlan[];
+  read: SqlRunRequest;
+  after: LinkedStepPlan[];
+}
+
+/** What each step changed: the rows the database says, `null` where it doesn't (a procedure's). */
+export interface LinkedStepOutcome {
+  part: 'before' | 'after';
+  index: number;
+  rowsAffected: number | null;
+}
+
+export interface LinkedAnswer extends SqlAnswer {
+  steps: LinkedStepOutcome[];
 }
 
 /** A procedure's refusal as a run's: its code and reason, its call redacted of its values. */
@@ -368,6 +401,210 @@ export class SqlRuns {
       } else {
         await this.letGo(request.runId, session, built);
       }
+    }
+  }
+
+  /**
+   * A linked run (`linked.ts`): on one writable connection of its own and in
+   * one transaction, the steps before the read, the read (its rows to
+   * `rows`, as an export's), the steps after it, then the commit. Any
+   * failure, stop or timeout before the commit rolls back, and nothing after
+   * it runs. Once the commit is sent, a cancel or the clock waits for it: the
+   * answer says what the database did. `slow` says the client stopped reading.
+   */
+  public async linkedRun(model: string, target: SqlTarget, plan: LinkedRunPlan, rows: RowCollector, slow: () => boolean): Promise<LinkedAnswer> {
+    const { dialect } = target;
+    const caps: SqlCaps = { maxRows: plan.read.maxRows, timeoutMs: plan.timeoutMs, maxBytes: plan.read.maxBytes };
+    // The read, checked as an export's statement is, before anything connects.
+    let read: ReturnType<typeof SqlRuns.statementOf>;
+    try {
+      read = plan.read.call
+        ? { classified: { statement: 'call' as const, redactedSql: redactedCall(plan.read.call.call) }, sql: '', binds: [] }
+        : SqlRuns.statementOf(dialect, plan.read);
+    } catch (e) {
+      throw e instanceof SqlRunError ? e.at('read', 0) : e;
+    }
+    /** Where the run is: what a failure names. */
+    let current: { part: LinkedPart; index: number | null; redactedSql: string | null; statement: string | null } = {
+      part: 'before', index: null, redactedSql: null, statement: null,
+    };
+    const fail = (code: SqlRunError['code'], message: string, durationMs: number | null = null) => new SqlRunError(
+      code, message, current.redactedSql, current.statement, durationMs,
+    ).at(current.part, current.index);
+
+    if (this.local.has(plan.runId) || this.stopping.has(plan.runId)) {
+      throw fail('run_in_progress', `Run ${plan.runId} is running`);
+    }
+    if (this.local.size >= this.maxRuns) {
+      throw fail('busy', `This instance runs ${this.maxRuns} statements already; try again`);
+    }
+    const registry = this.registry();
+    const expiresAt = new Date(Date.now() + CONNECT_MS + plan.timeoutMs + CANCEL_GRACE_MS + 60000);
+    if (registry && !(await registry.startSqlRun(plan.runId, model, this.instanceId, target.label, expiresAt))) {
+      throw fail('run_in_progress', `Run ${plan.runId} is running`);
+    }
+
+    let reason: 'timeout' | 'cancelled' | null = null;
+    let committing = false;
+    let session: SqlSession | null = null;
+    let abandon: () => void = () => undefined;
+    const abandoned = new Promise<'abandoned'>((resolve) => {
+      abandon = () => resolve('abandoned');
+    });
+    const stop = (why: 'timeout' | 'cancelled') => {
+      // The commit sent, the database decides: the answer says what it did.
+      if (reason || committing) {
+        return;
+      }
+      reason = why;
+      session?.cancel().catch(() => undefined);
+      setTimeout(abandon, CANCEL_GRACE_MS).unref?.();
+    };
+    this.local.set(plan.runId, { model, cancel: () => stop('cancelled') });
+    const stopped = (ranAt: number | null) => (reason === 'timeout'
+      ? fail('timeout', `The run went past ${elapsed(plan.timeoutMs)} and was stopped; its transaction was rolled back`, ranAt === null ? null : Date.now() - ranAt)
+      : fail('cancelled', 'The run was cancelled; its transaction was rolled back', ranAt === null ? null : Date.now() - ranAt));
+
+    let built: { driver: any; secrets: string[] } | null = null;
+    try {
+      try {
+        built = await target.build(caps);
+        session = await withTimeout(openSession(dialect, built.driver, caps, (message) => {
+          throw new Error(message);
+        }, { writable: true }), CONNECT_MS, 'Connecting');
+      } catch (e: any) {
+        if (reason) {
+          throw stopped(null);
+        }
+        throw fail('connect_failed', redact(String(e?.message ?? e), built?.secrets ?? []));
+      }
+      if (!session.step || !session.commit) {
+        throw fail('linked_run_unsupported', `${target.label} has no linked run`);
+      }
+      const open = session;
+      const unbindable = (binds: SqlBind[]) => (binds.length ? open.unbindable?.(binds) ?? null : null);
+      for (const step of [...plan.before, ...plan.after]) {
+        const problem = step.sql ? unbindable(step.sql.binds) : null;
+        if (problem) {
+          current = { part: step.part, index: step.index, redactedSql: step.redactedSql, statement: null };
+          throw new SqlRunError('parameters_unsupported', problem, step.redactedSql, null, null, null, null, `${dialect}_boolean`).at(step.part, step.index);
+        }
+      }
+      if (unbindable(read.binds)) {
+        throw new SqlRunError('parameters_unsupported', unbindable(read.binds)!, read.classified.redactedSql, read.classified.statement, null, null, null, `${dialect}_boolean`)
+          .at('read', 0);
+      }
+
+      const ranAt = Date.now();
+      const clock = setTimeout(() => stop('timeout'), plan.timeoutMs + CLOCK_GRACE_MS);
+      clock.unref?.();
+      const steps: LinkedStepOutcome[] = [];
+      let outcome: CallOutcome | null = null;
+      /** Waits for what runs on the database, unless the run was stopped and it won't end. */
+      const settled = async <T>(running: Promise<T>): Promise<T | null> => {
+        const done = await Promise.race([running, abandoned]);
+        if (reason) {
+          throw stopped(ranAt);
+        }
+        return done === 'abandoned' ? null : done as T;
+      };
+      const runStep = async (step: LinkedStepPlan) => {
+        if (reason) {
+          throw stopped(ranAt);
+        }
+        current = { part: step.part, index: step.index, redactedSql: step.redactedSql, statement: null };
+        let changed: number | null = null;
+        if (step.sql) {
+          changed = await settled(open.step!(step.sql.text, step.sql.binds));
+        } else {
+          if (!open.callStep) {
+            throw new ProcedureError('procedure_unsupported', `${target.label} calls no procedures in a linked run`, dialect);
+          }
+          for (const call of step.calls!.calls) {
+            current.redactedSql = redactedCall(call);
+            await settled(open.callStep(call, step.calls!.parts));
+            if (reason) {
+              throw stopped(ranAt);
+            }
+          }
+        }
+        steps.push({ part: step.part, index: step.index, rowsAffected: changed });
+      };
+      try {
+        for (const step of plan.before) {
+          await runStep(step);
+        }
+        if (reason) {
+          throw stopped(ranAt);
+        }
+        current = { part: 'read', index: 0, redactedSql: read.classified.redactedSql, statement: read.classified.statement };
+        if (plan.read.call) {
+          if (!open.call) {
+            throw new ProcedureError('procedure_unsupported', `${target.label} calls no procedures`, dialect);
+          }
+          outcome = await settled(open.call(plan.read.call.call, plan.read.call.parts, rows));
+        } else {
+          await settled(open.run(read.sql, rows, read.binds));
+        }
+        if (slow()) {
+          throw fail('client_too_slow', 'The client read too slowly: the run stopped reading, and its transaction was rolled back');
+        }
+        for (const step of plan.after) {
+          await runStep(step);
+        }
+        if (reason) {
+          throw stopped(ranAt);
+        }
+        // From here the database decides: neither a cancel nor the clock stops the commit.
+        committing = true;
+        clearTimeout(clock);
+        current = { part: 'commit', index: null, redactedSql: null, statement: null };
+        await open.commit!();
+      } catch (e: any) {
+        if (e instanceof SqlRunError) {
+          throw e.part ? e : e.at(current.part, current.index);
+        }
+        if (e instanceof ProcedureError && !reason) {
+          const call = current.part === 'read' ? plan.read.call?.call : undefined;
+          const failed = call ? procedureFailure(e, call) : new SqlRunError(e.code, e.message, current.redactedSql, 'call', null, null, null, e.reason);
+          throw failed.at(current.part, current.index);
+        }
+        if (reason) {
+          throw stopped(ranAt);
+        }
+        if (isTimeout(dialect, e, { ms: Date.now() - ranAt, timeoutMs: plan.timeoutMs })) {
+          const timedOut = fail('timeout', `A statement ran past ${elapsed(plan.timeoutMs)} and was stopped; the run's transaction was rolled back`, Date.now() - ranAt);
+          timedOut.databaseMessage = redact(String(e?.message ?? e), built.secrets);
+          throw timedOut;
+        }
+        throw new SqlRunError(
+          'query_failed',
+          redact(String(e?.message ?? e), built.secrets),
+          current.redactedSql,
+          current.statement,
+          Date.now() - ranAt,
+          null,
+          null,
+          queryFailedReason(dialect, e),
+        ).at(current.part, current.index);
+      } finally {
+        clearTimeout(clock);
+      }
+      return {
+        columns: rows.columns,
+        rows: rows.rows,
+        rowCount: rows.rows.length,
+        truncated: rows.truncated,
+        durationMs: Date.now() - ranAt,
+        statement: read.classified.statement,
+        redactedSql: read.classified.redactedSql,
+        ...(outcome ? { ignoredResultSets: outcome.ignoredResultSets } : {}),
+        steps,
+      };
+    } finally {
+      this.local.delete(plan.runId);
+      // Uncommitted, closing rolls back.
+      await this.letGo(plan.runId, session, built);
     }
   }
 

@@ -45,6 +45,10 @@ import {
 import {
   EXPORT_MAX_BUFFERED, EXPORT_MAX_TIMEOUT_MS, EXPORT_STALL_MS, EXPORT_TIMEOUT_MS, ExportError, ExportRows, exportFetchFromEnv,
 } from '../sql/export';
+import {
+  MAX_EACH_CALLS, MAX_STEPS, MAX_UPDATES, STEP_HASH,
+} from '../sql/linked';
+import type { LinkedAnswer } from '../sql/runs';
 import { adminAuth } from './auth';
 
 const file = Joi.object({
@@ -187,6 +191,9 @@ const connectionSchema = connectionTestSchema.keys({
   folderId: Joi.string().max(64).required(),
   // The procedures a run may call on it, by their exact names (checked by `checkProcedureList`).
   procedures: Joi.array().max(MAX_PROCEDURES).items(Joi.string().max(MAX_PROCEDURE_NAME)).default([]),
+  // Whether a linked run may change the database through it, and the step texts it may run, by their SHA-256 (`sql/linked.ts`).
+  allowUpdates: Joi.boolean().default(false),
+  updates: Joi.array().max(MAX_UPDATES).items(Joi.string().pattern(STEP_HASH)).default([]),
   revisions: Joi.object().pattern(Joi.string(), Joi.string().max(128)).default({}),
   // null: create it, never over another; a version: edit or move that version of it (R71 2.5).
   baseVersion: Joi.number().integer().min(1).allow(null)
@@ -279,6 +286,57 @@ const procedureSchema = Joi.object({
     .default(EXPORT_TIMEOUT_MS),
 });
 
+/** A procedure's argument in a linked run's step: a list where the step's `each` names it. */
+const stepArgumentSchema = Joi.object({
+  name: Joi.string().min(1).max(128).required(),
+  type: Joi.string().valid(...PROCEDURE_ARGUMENT_TYPES).required(),
+  value: Joi.alternatives(
+    Joi.string().max(10 * 1024 * 1024),
+    Joi.boolean(),
+    Joi.array().max(MAX_EACH_CALLS).items(Joi.alternatives(Joi.string().max(10 * 1024 * 1024), Joi.boolean()).allow(null)),
+  ).allow(null).required(),
+});
+
+/** A linked run's step: SQL sent whole, its `{{name}}` bound; or a procedure's call, once or per value of what `each` names. */
+const linkedStepSchema = Joi.object({
+  sql: Joi.string().min(1).max(100000),
+  parameters: exportSchema.extract('parameters'),
+  procedure: Joi.string().min(1).max(MAX_PROCEDURE_NAME),
+  // No default: a SQL step names none.
+  arguments: Joi.array().max(MAX_ARGUMENTS).items(stepArgumentSchema),
+  each: Joi.array().max(MAX_ARGUMENTS).items(Joi.string().min(1).max(128)),
+}).xor('sql', 'procedure')
+  .without('sql', ['each'])
+  .without('procedure', ['parameters']);
+
+/** A linked run (`sql/linked.ts`): its steps before and after the read, the read as an export's or a procedure's, its time cap. */
+const linkedRunSchema = Joi.object({
+  runId: Joi.string().pattern(RUN_ID).required(),
+  before: Joi.array().max(MAX_STEPS).items(linkedStepSchema).default([]),
+  read: Joi.object({
+    catalog: exportSchema.extract('catalog'),
+    schema: exportSchema.extract('schema'),
+    table: exportSchema.extract('table'),
+    columns: exportSchema.extract('columns'),
+    sql: exportSchema.extract('sql'),
+    parameters: exportSchema.extract('parameters'),
+    procedure: procedureSchema.extract('procedure').optional(),
+    // No default: a statement or a table names none.
+    arguments: Joi.array().max(MAX_ARGUMENTS).items(Joi.object({
+      name: Joi.string().min(1).max(128).required(),
+      type: Joi.string().valid(...PROCEDURE_ARGUMENT_TYPES).required(),
+      value: Joi.alternatives(Joi.string().max(10 * 1024 * 1024), Joi.boolean()).allow(null).required(),
+    })),
+  }).xor('table', 'sql', 'procedure')
+    .without('sql', ['catalog', 'schema', 'columns', 'arguments'])
+    .without('table', ['parameters', 'arguments'])
+    .without('procedure', ['catalog', 'schema', 'columns', 'parameters'])
+    .required(),
+  after: Joi.array().max(MAX_STEPS).items(linkedStepSchema).default([]),
+  timeoutMs: Joi.number().integer().min(1000).max(EXPORT_MAX_TIMEOUT_MS)
+    .default(EXPORT_TIMEOUT_MS),
+});
+
 const describeSchema = Joi.object({
   runId: Joi.string().pattern(RUN_ID).required(),
   sql: Joi.string().min(1).max(100000).required(),
@@ -316,6 +374,10 @@ const SQL_STATUS: Record<SqlFailure, number> = {
   procedure_unsupported: 400,
   invalid_arguments: 400,
   describe_unsupported: 422,
+  linked_run_unsupported: 400,
+  updates_off: 403,
+  update_not_allowed: 403,
+  client_too_slow: 422,
 };
 
 const overlaySchema = Joi.object({
@@ -935,7 +997,7 @@ export function initAdminRoutes(
     route: string,
     schema: Joi.ObjectSchema,
     describe: (body: any) => { source: string; statement: boolean },
-    execute: (model: string, name: string, body: any, rows: ExportRows) => Promise<SqlAnswer>,
+    execute: (model: string, name: string, body: any, rows: ExportRows) => Promise<SqlAnswer & Partial<Pick<LinkedAnswer, 'steps'>>>,
   ) => handle(route, async (req, res) => {
     const model = modelOf(req);
     const name = connectionNameOf(req);
@@ -1019,8 +1081,12 @@ export function initAdminRoutes(
       }
       rows.finishColumns();
       const ignored = answer.ignoredResultSets === undefined ? {} : { ignoredResultSets: answer.ignoredResultSets };
-      logger('xcube: export', { ...logged, outcome: 'ok', rows: rows.count, durationMs: answer.durationMs, ...ignored });
-      last({ end: { rows: rows.count, durationMs: answer.durationMs, ...ignored } });
+      // A linked run's: what each step changed, after the commit.
+      const steps = answer.steps ? { steps: answer.steps } : {};
+      logger('xcube: export', {
+        ...logged, outcome: 'ok', rows: rows.count, durationMs: answer.durationMs, ...ignored, ...steps,
+      });
+      last({ end: { rows: rows.count, durationMs: answer.durationMs, ...ignored, ...steps } });
     } catch (e) {
       if (e instanceof ExportError && !out) {
         throw new AdminError(400, e.code, e.message);
@@ -1033,17 +1099,24 @@ export function initAdminRoutes(
         }
         throw e;
       }
+      // A linked run's failure: where in it.
+      const at = e.part ? { part: e.part, index: e.index } : {};
       // A failure at error level, with the database's own words; a cancel is no failure.
       logger('xcube: export', {
         ...logged,
         outcome: e.code,
         rows: rows.count,
         durationMs: Date.now() - started,
+        ...at,
         ...(e.code === 'cancelled' ? {} : { error: e.message }),
         ...(e.databaseMessage ? { databaseMessage: e.databaseMessage } : {}),
       });
       if (out) {
-        last({ error: { code: e.code, message: e.message, rows: rows.count, ...(e.reason ? { reason: e.reason } : {}) } });
+        last({
+          error: {
+            code: e.code, message: e.message, rows: rows.count, ...(e.reason ? { reason: e.reason } : {}), ...at,
+          },
+        });
         return;
       }
       finished = true;
@@ -1055,6 +1128,7 @@ export function initAdminRoutes(
         error: e.message,
         code: e.code,
         ...(e.reason ? { reason: e.reason } : {}),
+        ...at,
         // A statement's export, or a procedure's: what its SQL run would say of it, its values never among it.
         ...(!answersStatement ? {} : {
           ...(e.refused ? { refused: e.refused } : {}),
@@ -1084,6 +1158,28 @@ export function initAdminRoutes(
     procedureSchema,
     (body) => ({ source: `procedure ${body.procedure}`, statement: true }),
     (model, name, body, rows) => runtime.exportProcedure(model, name, body, rows),
+  ));
+
+  /**
+   * A linked run (`sql/linked.ts`): steps before the read, the read streamed
+   * as an export's, steps after it, and the commit, in one transaction, on
+   * a connection that allows updates. The `end` line, written after the
+   * commit, says what each step changed; a failure names its `part` and
+   * `index`. Logged without its SQL or values.
+   */
+  app.post(`${base}/connections/:name/linked-run`, auth, json, streamRows(
+    'linked-run',
+    linkedRunSchema,
+    (body) => {
+      let read = 'a table';
+      if (body.read.procedure !== undefined) {
+        read = 'a procedure';
+      } else if (body.read.sql !== undefined) {
+        read = 'a statement';
+      }
+      return { source: `linked run (${body.before.length} before, ${read}, ${body.after.length} after)`, statement: true };
+    },
+    (model, name, body, rows) => runtime.linkedRun(model, name, body, rows),
   ));
 
   app.get(`${base}/sql/runs/:runId`, auth, handle('sql-run', async (req, res) => {
