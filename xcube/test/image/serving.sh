@@ -258,10 +258,13 @@ status="$(conn POST /connections/default/sql '{"sql": "DELETE FROM public.servin
 [ "$status" = 400 ] && grep -q '"code":"not_read_only"' /tmp/xcube-admin.json || { echo "a write answered $status: $(cat /tmp/xcube-admin.json)"; exit 1; }
 echo "SQL runner check passed: read-only SQL on the connection, capped, a write refused."
 
-# The drivers a connection may use, `hive` and `impala` among them, and `db2` unavailable without its jar (wechart's db_support R2).
+# The drivers a connection may use, `hive` and `impala` among them, and `db2` unavailable without its jar (wechart's db_support R2);
+# which of them a linked run runs on (wechart's C13).
 status="$(signed GET /drivers)"
-[ "$status" = 200 ] && grep -q '{"type":"hive","available":true}' /tmp/xcube-admin.json && grep -q '{"type":"impala","available":true}' /tmp/xcube-admin.json \
-  && grep -q '{"type":"db2","available":false,"reason":"No driver jar is mounted for db2: this deployment sets no XCUBE_JDBC_DRIVERS_DIR"}' /tmp/xcube-admin.json \
+[ "$status" = 200 ] && grep -q '{"type":"hive","available":true,"linkedRun":false}' /tmp/xcube-admin.json \
+  && grep -q '{"type":"impala","available":true,"linkedRun":false}' /tmp/xcube-admin.json \
+  && grep -q '{"type":"postgres","available":true,"linkedRun":true}' /tmp/xcube-admin.json \
+  && grep -q '{"type":"db2","available":false,"reason":"No driver jar is mounted for db2: this deployment sets no XCUBE_JDBC_DRIVERS_DIR","linkedRun":true}' /tmp/xcube-admin.json \
   || { echo "the drivers answered $status: $(cat /tmp/xcube-admin.json)"; exit 1; }
 status="$(signed POST /connections/test '{"driver": "db2", "authMethod": "password", "fields": {"host": "db2.example", "database": "SAMPLE", "user": "u"}}')"
 [ "$status" = 503 ] && grep -q '"code":"driver_unavailable"' /tmp/xcube-admin.json \
