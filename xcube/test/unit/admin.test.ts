@@ -67,6 +67,22 @@ describe('admin routes', () => {
     }
   });
 
+  test('a key set holding a kid another model holds, with XCUBE_EXCLUSIVE_KIDS: 409 kid_in_use, naming the kid, never the model', async () => {
+    const { app: a } = app({
+      putKeys: async () => ({ outcome: 'kid_in_use', kids: ['ta'], current: null }),
+    });
+    const res = await request(a).put('/cubejs-api/v1/semantic/models/tenant-b/keys').set('Authorization', `Bearer ${TOKEN}`)
+      .send({ version: 1, keys: [{ kty: 'RSA', kid: 'ta', n: 'x', e: 'AQAB' }] })
+      .expect(409);
+    expect(res.body).toEqual({
+      error: 'Another model\'s key set holds "ta", and this deployment gives each model kids of its own (XCUBE_EXCLUSIVE_KIDS)',
+      code: 'kid_in_use',
+      model: 'tenant-b',
+      kids: ['ta'],
+      version: null,
+    });
+  });
+
   test('a JDBC type without its jar: 503 driver_unavailable, for a connection test and a SQL run alike', async () => {
     const reason = 'No driver jar is mounted for db2: this deployment sets no XCUBE_JDBC_DRIVERS_DIR';
     const { app: a } = app({

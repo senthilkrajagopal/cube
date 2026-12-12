@@ -132,7 +132,9 @@ export interface StoredKeySet {
 
 export type PutKeysResult =
   | { outcome: 'replaced' | 'unchanged'; current: StoredKeySet }
-  | { outcome: 'stale' | 'conflict'; current: StoredKeySet };
+  | { outcome: 'stale' | 'conflict'; current: StoredKeySet }
+  /** `exclusive` only: kids another model's set holds. */
+  | { outcome: 'kid_in_use'; current: StoredKeySet | null; kids: string[] };
 
 /** A workspace's or a proposal's unpublished items, as stored. */
 /** A data source an overlay brings: a connection as it would land in its folder, secrets sealed. */
@@ -266,7 +268,7 @@ export interface RevisionStore {
   }>;
   permissions(model: string): Promise<StoredPermissions | null>;
   versions(): Promise<ModelVersions[]>;
-  putKeys(model: string, set: StoredKeySet): Promise<PutKeysResult>;
+  putKeys(model: string, set: StoredKeySet, options?: { exclusive?: boolean }): Promise<PutKeysResult>;
   keys(model: string): Promise<StoredKeySet | null>;
   /**
    * Stores an overlay's new content, or only extends its life when the
@@ -593,10 +595,21 @@ export class PgRevisionStore implements RevisionStore {
    * Replaces the model's key set when `set.version` is newer than the one
    * stored; the same version again is taken only as the same set.
    */
-  public async putKeys(model: string, set: StoredKeySet): Promise<PutKeysResult> {
+  public async putKeys(model: string, set: StoredKeySet, options: { exclusive?: boolean } = {}): Promise<PutKeysResult> {
     const { s } = this;
     return inTransaction(this.pool, async (client) => {
       await client.query("SET LOCAL lock_timeout = '10s'");
+      if (options.exclusive) {
+        // One push at a time across models, so two can't each take a kid the other is taking.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${s}.model_keys`]);
+        const { rows } = await client.query(
+          `SELECT DISTINCT kid FROM ${s}.model_keys WHERE model <> $1 AND kid = ANY($2::text[]) ORDER BY kid`,
+          [model, set.keys.map((k) => k.kid)],
+        );
+        if (rows.length) {
+          return { outcome: 'kid_in_use', current: await this.keysIn(client, model), kids: rows.map((r) => r.kid) };
+        }
+      }
       await client.query(`INSERT INTO ${s}.models (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`, [model]);
       await client.query(`SELECT 1 FROM ${s}.models WHERE id = $1 FOR UPDATE`, [model]);
       const stored = await this.keysIn(client, model);

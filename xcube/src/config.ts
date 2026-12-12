@@ -147,6 +147,20 @@ export function createConfig(
   };
   RUNTIMES.set(contextToAppId, runtime);
   const userRewrite = cube.queryRewrite;
+  // Every model has its own pre-aggregation schema, fixed whatever its connections, as a compiled
+  // model keeps the schema it was compiled with.
+  const preAggregationsSchema = async (context: any) => {
+    const configured = typeof cube.preAggregationsSchema === 'function'
+      ? await cube.preAggregationsSchema(context)
+      : cube.preAggregationsSchema;
+    const base = configured
+      ?? getEnv('preAggregationsSchema')
+      ?? ((cube.devServer ?? getEnv('devMode')) ? 'dev_pre_aggregations' : 'prod_pre_aggregations');
+    const model = runtime.modelOfContext(context);
+    return model ? modelSchema(base, model) : base;
+  };
+  // The same for a model's Cube Store SQL runs, which may read only its own (`sql/runner.ts`).
+  runtime.setRollupSchema((model) => preAggregationsSchema({ securityContext: { [serving.modelClaim ?? 'xcubeModel']: model } }));
 
   return {
     ...cube,
@@ -205,16 +219,7 @@ export function createConfig(
       runtime.noteEpochOrchestrator(model, epoch ?? '-', id);
       return id;
     },
-    preAggregationsSchema: async (context: any) => {
-      const configured = typeof cube.preAggregationsSchema === 'function'
-        ? await cube.preAggregationsSchema(context)
-        : cube.preAggregationsSchema;
-      const base = configured
-        ?? getEnv('preAggregationsSchema')
-        ?? ((cube.devServer ?? getEnv('devMode')) ? 'dev_pre_aggregations' : 'prod_pre_aggregations');
-      const model = runtime.modelOfContext(context);
-      return model ? modelSchema(base, model) : base;
-    },
+    preAggregationsSchema,
     // A model's connection names its driver type; any other data source is
     // cube.js's, or Cube's from its environment. Only `{ type }`: xcube hands
     // Cube the driver itself (XcubeServerCore.resolveDriver).

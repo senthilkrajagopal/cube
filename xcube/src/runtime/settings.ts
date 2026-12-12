@@ -31,6 +31,13 @@ export interface XcubeSettings {
   cubeStoreQueryTimeoutMs?: number;
   /** The most SQL runs and exports at once on one instance (`MAX_RUNS` when absent). */
   maxSqlRuns?: number;
+  /**
+   * What a model's Cube Store SQL run may read beyond its own rollup schema:
+   * Cube Store's catalog (`information_schema`, `system`), which names every
+   * model's tables (`all`, the default), or nothing (`own`). Another model's
+   * rollups are refused either way.
+   */
+  cubeStoreCatalog?: 'all' | 'own';
   /** Bearer tokens the admin routes accept. */
   adminTokens: string[];
   /** Most models one process keeps state for; a model beyond it is refused. */
@@ -88,6 +95,15 @@ export interface TokenSettings {
   serviceKeys: string;
   /** A file holding them instead, re-read when it changes (a mounted Secret). */
   serviceKeysFile?: string;
+  /**
+   * No credential serves every model (`XCUBE_PER_MODEL_CREDENTIALS`): a model's
+   * admin routes and Cube's API take only a service token naming that model.
+   * A service token naming none, and the admin tokens, serve only the routes
+   * of no model (credential keys, rewrap, DuckDB).
+   */
+  perModelCredentials?: boolean;
+  /** A kid one model's key set holds is refused in another's (`XCUBE_EXCLUSIVE_KIDS`). */
+  exclusiveKids?: boolean;
 }
 
 export const DEFAULT_TOKENS: TokenSettings = {
@@ -165,6 +181,22 @@ function hs256(raw: string | undefined): 'until-keys' | 'off' {
   return value;
 }
 
+function cubeStoreCatalog(raw: string | undefined): 'all' | 'own' {
+  const value = (raw || 'all').toLowerCase();
+  if (value !== 'all' && value !== 'own') {
+    throw new Error(`XCUBE_CUBESTORE_CATALOG is all or own, not ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+function flag(env: NodeJS.ProcessEnv, name: string): boolean {
+  const value = (env[name] || 'false').toLowerCase();
+  if (value !== 'true' && value !== 'false') {
+    throw new Error(`${name} is true or false, not ${JSON.stringify(env[name])}`);
+  }
+  return value === 'true';
+}
+
 function fileTypes(raw: string | undefined): 'yaml' | 'all' {
   const value = (raw || 'yaml').toLowerCase();
   if (value !== 'yaml' && value !== 'all') {
@@ -188,6 +220,11 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): XcubeSett
     if (token === env.CUBEJS_API_SECRET) {
       throw new Error('XCUBE_ADMIN_TOKENS must not hold CUBEJS_API_SECRET');
     }
+  }
+
+  if (flag(env, 'XCUBE_PER_MODEL_CREDENTIALS') && !env.XCUBE_SERVICE_KEYS && !env.XCUBE_SERVICE_KEYS_FILE) {
+    // Only a service token naming its model would reach a model's routes, and none could be verified.
+    throw new Error('XCUBE_PER_MODEL_CREDENTIALS=true needs the service credential: set XCUBE_SERVICE_KEYS or XCUBE_SERVICE_KEYS_FILE');
   }
 
   // Checked here, so a value that isn't one fails xcube as it starts, not a DuckDB source's first query.
@@ -214,6 +251,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): XcubeSett
     connectionHeartbeatMs: heartbeat(number(env, 'XCUBE_CONNECTION_HEARTBEAT_MS', DEFAULT_CONNECTION_HEARTBEAT_MS)),
     cubeStoreQueryTimeoutMs: cubeStoreTimeout(number(env, 'XCUBE_CUBESTORE_QUERY_TIMEOUT', 120)) * 1000,
     maxSqlRuns: maxSqlRuns(number(env, 'XCUBE_MAX_SQL_RUNS', MAX_RUNS)),
+    cubeStoreCatalog: cubeStoreCatalog(env.XCUBE_CUBESTORE_CATALOG),
     adminTokens,
     maxModels: number(env, 'XCUBE_MAX_MODELS', 1000),
     modules: {
@@ -237,6 +275,8 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): XcubeSett
       hs256: hs256(env.XCUBE_HS256),
       serviceKeys: env.XCUBE_SERVICE_KEYS || '',
       serviceKeysFile: env.XCUBE_SERVICE_KEYS_FILE || undefined,
+      perModelCredentials: flag(env, 'XCUBE_PER_MODEL_CREDENTIALS'),
+      exclusiveKids: flag(env, 'XCUBE_EXCLUSIVE_KIDS'),
     },
   };
 }

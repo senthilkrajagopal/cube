@@ -43,6 +43,8 @@ export interface ValidateOptions {
   files: SnapshotFile[];
   lane: CompileLane;
   priority: Priority;
+  /** Whose snapshot it is: models take turns in the lane. */
+  model?: string;
   probes: Probe[];
   /** Registers the candidate for `fn`, and drops it and its compiled model after. */
   withCandidate: <T>(fn: (candidate: CandidateHandle) => Promise<T>) => Promise<T>;
@@ -53,7 +55,9 @@ export interface ValidateOptions {
  * Cube's own path with the options it serves models with, then each probe,
  * one at a time, since they are planned on the event loop.
  */
-export async function validateSnapshot({ files, lane, priority, probes, withCandidate }: ValidateOptions): Promise<ValidationResult> {
+export async function validateSnapshot({
+  files, lane, priority, model, probes, withCandidate,
+}: ValidateOptions): Promise<ValidationResult> {
   const yaml = yamlErrors(files);
   if (yaml.length) {
     return { valid: false, errors: yaml, cubeMessage: null, probes: [] };
@@ -87,5 +91,5 @@ export async function validateSnapshot({ files, lane, priority, probes, withCand
       results.push(await candidate.probe(probe));
     }
     return { valid: true, errors: [], cubeMessage: null, probes: results };
-  }));
+  }), model);
 }

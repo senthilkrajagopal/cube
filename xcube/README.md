@@ -99,6 +99,11 @@ In both modes:
     14 refuses to start on a schema at 14.
   - **Schema version 15** adds each connection's allowed `procedures`. It is
     additive: an xcube at 14 runs on it, and calls no procedures.
+  - **Schema version 17** adds `sql_model_runs`, where SQL runs are noted by
+    model and run id, so a run id is one per model. It is additive: an
+    xcube at 14 to 16 runs on it, and notes its runs in `sql_runs` as before.
+    During a rollout a cancel reaches only the instances noting runs in the
+    same table, those of its own version.
   - **Schema version 16** adds each connection's `allowUpdates` and
     `updates` (linked runs). It is additive: an xcube at 14 or 15 runs on it,
     and runs no linked run. A connection such an xcube stores keeps the
@@ -198,6 +203,8 @@ In both modes:
 | `XCUBE_TOKEN_CLOCK_TOLERANCE_S` | `60` | Clock skew allowed on `exp`, `iat` and `nbf` |
 | `XCUBE_TOKEN_MAX_LIFETIME_S` | `3600` | The longest a token may live (`exp - iat`) |
 | `XCUBE_HS256` | `until-keys` | Tokens signed with `CUBEJS_API_SECRET`: taken for a model until it has keys, or `off` |
+| `XCUBE_PER_MODEL_CREDENTIALS` | `false` | `true`: no credential serves every model. A model's admin routes, and Cube's API (jobs, introspection), take only a service token naming that model. An admin token (`XCUBE_ADMIN_TOKENS`), or a service token naming no model, serves only the routes of no model (`credential-keys`, `credentials/rewrap`, `duckdb`). Needs `XCUBE_SERVICE_KEYS` or `XCUBE_SERVICE_KEYS_FILE` |
+| `XCUBE_EXCLUSIVE_KIDS` | `false` | `true`: a key set holding a kid another model's set holds is refused (`409 kid_in_use`), so a user token's kid alone names its model |
 | `XCUBE_OVERLAY_TTL_S` | `86400` | How long an overlay lives when its push names no `ttlSeconds` |
 | `XCUBE_OVERLAY_MAX_TTL_S` | `604800` | The longest an overlay may live; each push extends it |
 | `XCUBE_MAX_OVERLAYS` | `1000` | The most overlays one model holds |
@@ -218,9 +225,10 @@ In both modes:
 | `XCUBE_MAX_MODELS` | `1000` | The most models one process follows |
 | `XCUBE_MODULE_PACK_MIN` | `50` | Groups smaller than this are packed together into modules |
 | `XCUBE_MODULE_PACK_MAX` | `300` | The most items a packed module holds |
-| `XCUBE_COMPILE_QUEUE` | `4` | Imports and checks that may wait to compile; more answer `503` |
+| `XCUBE_COMPILE_QUEUE` | `4` | Imports and checks that may wait to compile; more answer `503`. One compile runs at a time per process, the highest priority first (activation, then imports, then checks); within a priority, models take turns, the one whose last turn is oldest first, so a model's large publish (a compile per module) never holds another's behind all of it |
 | `XCUBE_COMPILE_WAIT_MS` | `120000` | How long one may wait |
 | `XCUBE_CATCH_UP_MS` | `10000` | How long a request naming a newer revision waits for it |
+| `XCUBE_CUBESTORE_CATALOG` | `all` | What a model's Cube Store SQL run may read beyond its own rollup schema: Cube Store's catalog (`information_schema`, `system`), which names every model's tables (`all`), or nothing (`own`; list the model's tables with `GET …/cubestore/tables`). Another model's rollups are refused either way |
 | `XCUBE_MAX_SQL_RUNS` | `16` | The most SQL runs and exports one instance holds at once (1 to 1,000); more answer `503 busy`. Each holds up to its byte cap of rows (an export streams), and a JDBC one a thread of Node's pool (`UV_THREADPOOL_SIZE`) while it waits on the database |
 | `XCUBE_CUBESTORE_QUERY_TIMEOUT` | `120` | Cube Store's own query timeout in seconds, as set on it (`CUBESTORE_QUERY_TIMEOUT`): when a stopped SQL run that Cube Store runs on ends at the latest |
 | `XCUBE_ALLOW_POD_ROLE` | unset | `true` lets Athena and DuckDB S3 connections sign in as the Cube pods' own AWS role (`pod-role`). Unset, they must carry an access key |
@@ -433,7 +441,16 @@ policies still apply within:
   - its admin routes (`403 forbidden` for another);
   - the jobs it posts, whose contexts must all name it.
 
-  One naming no model serves every model.
+  One naming no model serves every model, unless
+  `XCUBE_PER_MODEL_CREDENTIALS=true`:
+  - a model's admin routes then take only a service token naming that model.
+    An admin token, or a service token naming no model, is `403
+    model_credential_required` there;
+  - those serve only the routes of no model (`GET /v1/semantic/credential-keys`,
+    `POST /v1/semantic/credentials/rewrap`, `GET /v1/semantic/duckdb`), which
+    open no model's data;
+  - Cube's API refuses a service token naming no model (`403`, `Invalid
+    token: A service token must name its model in <modelClaim>`).
 - **HS256 tokens** signed with `CUBEJS_API_SECRET` still go to Cube's own check. They are taken for a model only until it has keys, and a token naming no model only until no model has any. `XCUBE_HS256=off` refuses them all.
 - **The SQL API.**
   - **`POST /v1/cubesql`** answers on the REST port with no Postgres-wire listener. With neither `CUBEJS_PG_SQL_PORT` nor `CUBEJS_SQL_PORT` set, xcube starts Cube's SQL interface itself (Cube starts it only with a port), and the native side then opens no Postgres server. Leave `CUBESQL_PG_PORT` unset too: cubesql opens one on that port by itself.
@@ -1366,9 +1383,20 @@ BigQuery's cancels, SQL Server's attention, Oracle's break, Dremio's job
 cancel, Trino's kill by query id, Athena's `StopQueryExecution`, DuckDB's
 interrupt). On ClickHouse the run lets go of its request, which ends the query
 there (`cancel_http_readonly_queries_on_client_close`), and tries `KILL QUERY`,
-which a SELECT-only login may not. One run per `runId` at a time.
+which a SELECT-only login may not. One run per `runId` at a time in a model;
+another model's run of the same id is another run.
 
-**Cube Store**: SELECT and EXPLAIN. It holds every model's rollups.
+**Cube Store**: SELECT and EXPLAIN. It holds every model's rollups, and a
+model's run reads only its own:
+- **Its own rollup schema.** xcube reads each statement's plan (`EXPLAIN`)
+  before running it, and refuses it when the plan scans a table outside the
+  model's rollup schema (`<schema>_<model>_<hash>`, as Cube names it): `403
+  outside_model`, `reason: "cubestore_outside_model"`. A join, a union and a
+  subquery are all in the plan. An `EXPLAIN` is held to the same rule.
+- **The catalog.** `information_schema` and `system` name every model's
+  tables. With `XCUBE_CUBESTORE_CATALOG=all` (the default) a run reads them;
+  with `own` they are refused as `outside_model` too, and `GET
+  …/cubestore/tables` lists the model's own tables instead.
 - Its `system.cache`, `system.queue` and `system.queue_results` are refused:
   they hold Cube's cached results and queued queries.
 - Its cache, queue and maintenance commands are refused, as Cube Cloud's
@@ -1607,6 +1635,13 @@ Replaces the public keys the model's user tokens are signed with:
   - named by a unique `kid` that isn't the service credential's.
 
   Otherwise `400 invalid_keys` or `service_kid`. The set holds 1 to 10 keys.
+- **With `XCUBE_EXCLUSIVE_KIDS=true`**, no kid may be another model's: a set
+  holding one is refused, and nothing of it is stored: `409 kid_in_use`,
+  `{ error, code, model, kids, version }`, `kids` naming the kids taken,
+  never which model holds them, `version` the model's stored set's (`null`:
+  none). Pushes are checked one at a time across models, so two models can't
+  each take one kid at once. A kid two models shared before it was turned on
+  is refused in the next push of either.
 - **`issuer`**, when given, is the `iss` every user token must carry.
 - **From the first push on**, the model takes RS256 tokens only.
 
@@ -2246,7 +2281,16 @@ then the `after` steps in order, then commits:
 
 #### `POST …/cubestore/sql`
 
-The same, on Cube Store.
+The same, on Cube Store, held to the model's own rollups (see SQL runner,
+Cube Store).
+
+#### `GET …/cubestore/tables`
+
+The model's own tables in Cube Store, read by xcube from Cube Store's
+catalog, so that no run need read the catalog of every model:
+`{ model, schema, tables: [{ name, buildRangeEnd, sealAt }] }`, sorted by
+name. `schema` is the model's rollup schema. `404 unknown_connection` when
+this Cube has no Cube Store.
 
 #### `POST …/sql/cancel`
 

@@ -378,6 +378,7 @@ const SQL_STATUS: Record<SqlFailure, number> = {
   updates_off: 403,
   update_not_allowed: 403,
   client_too_slow: 422,
+  outside_model: 403,
 };
 
 const overlaySchema = Joi.object({
@@ -677,6 +678,16 @@ export function initAdminRoutes(
     const model = modelOf(req);
     const body = valid<any>(keysSchema, req.body);
     const result = await runtime.putKeys(model, body);
+    if (result.outcome === 'kid_in_use') {
+      logger('xcube: key set pushed', { model, version: body.version, outcome: result.outcome, kids: result.kids });
+      // Which kids, never which models hold them.
+      throw new AdminError(
+        409,
+        'kid_in_use',
+        `Another model's key set holds ${result.kids.map((k) => `"${k}"`).join(', ')}, and this deployment gives each model kids of its own (XCUBE_EXCLUSIVE_KIDS)`,
+        { model, kids: result.kids, version: result.current?.version ?? null },
+      );
+    }
     const { current } = result;
     const answer = {
       model, version: current.version, issuer: current.issuer, kids: current.keys.map((k) => k.kid),
@@ -971,6 +982,20 @@ export function initAdminRoutes(
   }));
 
   app.post(`${base}/cubestore/sql`, auth, json, runSql('cubestore-sql', () => ({ cubeStore: true })));
+
+  // The model's own tables in Cube Store: what a run may read, without the catalog of every model.
+  app.get(`${base}/cubestore/tables`, auth, handle('cubestore-tables', async (req, res) => {
+    const model = modelOf(req);
+    await requireModel(model);
+    try {
+      res.json({ model, ...await runtime.cubeStoreTables(model) });
+    } catch (e) {
+      if (e instanceof SqlRunError) {
+        throw new AdminError(SQL_STATUS[e.code], e.code, e.message);
+      }
+      throw e;
+    }
+  }));
 
   // A statement's result columns and types, without its rows: the database's own describe, or the statement run to answer none.
   app.post(`${base}/connections/:name/describe`, auth, json, runSql(

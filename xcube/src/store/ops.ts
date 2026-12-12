@@ -186,53 +186,54 @@ export class PgOpsStore {
     return [...byInstance.values()].sort((a, b) => b.lastTickAt.getTime() - a.lastTickAt.getTime());
   }
 
-  /** Notes a SQL run as running on an instance; `false` while a run of that id still runs. */
+  /** Notes a model's SQL run as running on an instance; `false` while that model's run of that id still runs. */
   public async startSqlRun(runId: string, model: string, instance: string, target: string, expiresAt: Date): Promise<boolean> {
-    await this.pool.query(`DELETE FROM ${this.s}.sql_runs WHERE expires_at < now()`);
+    await this.pool.query(`DELETE FROM ${this.s}.sql_model_runs WHERE expires_at < now()`);
     const { rowCount } = await this.pool.query(
-      `INSERT INTO ${this.s}.sql_runs (run_id, model, instance, target, expires_at) VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (run_id) DO NOTHING`,
-      [runId, model, instance, target, expiresAt],
+      `INSERT INTO ${this.s}.sql_model_runs (model, run_id, instance, target, expires_at) VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (model, run_id) DO NOTHING`,
+      [model, runId, instance, target, expiresAt],
     );
     return rowCount === 1;
   }
 
-  public async endSqlRun(runId: string, instance: string): Promise<void> {
-    await this.pool.query(`DELETE FROM ${this.s}.sql_runs WHERE run_id = $1 AND instance = $2`, [runId, instance]);
+  public async endSqlRun(runId: string, model: string, instance: string): Promise<void> {
+    await this.pool.query(`DELETE FROM ${this.s}.sql_model_runs WHERE model = $1 AND run_id = $2 AND instance = $3`, [model, runId, instance]);
   }
 
   /** The instance running a model's SQL run, while it runs. */
   public async sqlRunInstance(runId: string, model: string): Promise<string | null> {
     const { rows: [row] } = await this.pool.query(
-      `SELECT instance FROM ${this.s}.sql_runs WHERE run_id = $1 AND model = $2 AND expires_at > now()`,
-      [runId, model],
+      `SELECT instance FROM ${this.s}.sql_model_runs WHERE model = $1 AND run_id = $2 AND expires_at > now()`,
+      [model, runId],
     );
     return row?.instance ?? null;
   }
 
-  /** Notes a SQL run as stopped but run on by Cube Store, until `endsBy` at the latest. */
-  public async stopSqlRun(runId: string, instance: string, endsBy: Date | null): Promise<void> {
+  /** Notes a model's SQL run as stopped but run on by Cube Store, until `endsBy` at the latest. */
+  public async stopSqlRun(runId: string, model: string, instance: string, endsBy: Date | null): Promise<void> {
     await this.pool.query(
-      `UPDATE ${this.s}.sql_runs SET stopped_at = now(), ends_by = $3::timestamptz,
-         expires_at = GREATEST(expires_at, COALESCE($3::timestamptz, now()) + interval '2 minutes')
-       WHERE run_id = $1 AND instance = $2`,
-      [runId, instance, endsBy],
+      `UPDATE ${this.s}.sql_model_runs SET stopped_at = now(), ends_by = $4::timestamptz,
+         expires_at = GREATEST(expires_at, COALESCE($4::timestamptz, now()) + interval '2 minutes')
+       WHERE model = $1 AND run_id = $2 AND instance = $3`,
+      [model, runId, instance, endsBy],
     );
   }
 
   /** Keeps a stopping SQL run's note while its instance follows it: it lapses within minutes of the instance stopping. */
-  public async touchSqlRun(runId: string, instance: string): Promise<void> {
+  public async touchSqlRun(runId: string, model: string, instance: string): Promise<void> {
     await this.pool.query(
-      `UPDATE ${this.s}.sql_runs SET expires_at = GREATEST(expires_at, now() + interval '2 minutes') WHERE run_id = $1 AND instance = $2`,
-      [runId, instance],
+      `UPDATE ${this.s}.sql_model_runs SET expires_at = GREATEST(expires_at, now() + interval '2 minutes')
+       WHERE model = $1 AND run_id = $2 AND instance = $3`,
+      [model, runId, instance],
     );
   }
 
   /** A model's SQL run while it runs, or runs on stopped: `null` once it has ended. */
   public async sqlRunState(runId: string, model: string): Promise<{ stopped: boolean; endsBy: Date | null } | null> {
     const { rows: [row] } = await this.pool.query(
-      `SELECT stopped_at, ends_by FROM ${this.s}.sql_runs WHERE run_id = $1 AND model = $2 AND expires_at > now()`,
-      [runId, model],
+      `SELECT stopped_at, ends_by FROM ${this.s}.sql_model_runs WHERE model = $1 AND run_id = $2 AND expires_at > now()`,
+      [model, runId],
     );
     return row ? { stopped: row.stopped_at !== null, endsBy: row.ends_by ? new Date(row.ends_by) : null } : null;
   }

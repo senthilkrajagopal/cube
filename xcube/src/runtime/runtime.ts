@@ -667,6 +667,50 @@ export class XcubeRuntime {
     this.options = options;
   }
 
+  /** The model's rollup schema as Cube names it (`config.ts`'s `preAggregationsSchema`): set by `config()`. */
+  protected rollupSchema?: (model: string) => Promise<string>;
+
+  public setRollupSchema(of: (model: string) => Promise<string>) {
+    this.rollupSchema = of;
+  }
+
+  /** A model's own rollup schema in Cube Store, as its compiled models name it. */
+  public async rollupSchemaOf(model: string): Promise<string> {
+    if (!this.rollupSchema) {
+      throw new SqlRunError('unknown_connection', 'This Cube names no rollup schema per model: cube.js does not use require(\'xcube\').config()');
+    }
+    return this.rollupSchema(model);
+  }
+
+  /**
+   * A model's own tables in Cube Store: its rollup schema's, from Cube
+   * Store's catalog, read here so that no run reads the catalog of every model.
+   */
+  public async cubeStoreTables(model: string): Promise<{ schema: string; tables: { name: string; buildRangeEnd: string | null; sealAt: string | null }[] }> {
+    const core = this.requireCore();
+    const driver = core.cubeStoreDriver ? await core.cubeStoreDriver() : null;
+    if (!driver) {
+      throw new SqlRunError('unknown_connection', 'This Cube has no Cube Store');
+    }
+    const schema = await this.rollupSchemaOf(model);
+    if (!/^[a-z0-9_]+$/.test(schema)) {
+      // Written into the statement: Cube Store takes no bound values. A schema xcube names is always of these.
+      throw new Error(`Rollup schema ${JSON.stringify(schema)} isn't one xcube names`);
+    }
+    try {
+      const rows: any[] = await driver.query(
+        `SELECT table_name, build_range_end, seal_at FROM information_schema.tables WHERE table_schema = '${schema}' ORDER BY table_name`,
+        [],
+      );
+      return {
+        schema,
+        tables: rows.map((r) => ({ name: String(r.table_name), buildRangeEnd: r.build_range_end ?? null, sealAt: r.seal_at ?? null })),
+      };
+    } finally {
+      await Promise.resolve(driver.release?.()).catch(() => undefined);
+    }
+  }
+
   /**
    * Connects, migrates, starts following revisions and reads every model's
    * current revision. Retries the connection for as long as it takes: a
@@ -2403,6 +2447,8 @@ export class XcubeRuntime {
       return {
         dialect: 'cubestore',
         label: 'cubestore',
+        // Its own rollups only; Cube Store's catalog, which names every model's tables, where the deployment allows it.
+        cubeStore: { schema: await this.rollupSchemaOf(model), catalog: (this.settings.cubeStoreCatalog ?? 'all') === 'all' },
         build: async () => {
           const driver = await core.cubeStoreDriver!();
           if (!driver) {
@@ -2569,7 +2615,7 @@ export class XcubeRuntime {
         });
         await compilerApi.getCompilers({ requestId });
         resident.compiled = true;
-      }).finally(() => this.compiling.delete(resident.appId));
+      }, resident.model).finally(() => this.compiling.delete(resident.appId));
       this.compiling.set(resident.appId, pending);
     }
     await pending;
@@ -2899,7 +2945,7 @@ export class XcubeRuntime {
   protected notified(model: string, notice: Notice = {}) {
     if (notice.sqlCancel !== undefined) {
       if (notice.instance === this.instanceId) {
-        this.sqlRuns.cancelHere(notice.sqlCancel);
+        this.sqlRuns.cancelHere(model, notice.sqlCancel);
       }
       return;
     }
@@ -3506,7 +3552,7 @@ export class XcubeRuntime {
         await this.lane.run(Priority.Activate, async () => {
           const compilerApi = await core.getCompilerApi(context);
           await compilerApi.getCompilers({ requestId });
-        });
+        }, model);
         resident.compiled = true;
         compiled++;
       }
@@ -3788,6 +3834,7 @@ export class XcubeRuntime {
       files,
       lane: this.lane,
       priority,
+      model,
       probes,
       withCandidate: async (fn) => {
         const id = crypto.randomUUID();
@@ -4048,7 +4095,11 @@ export class XcubeRuntime {
       const { n, e } = key.export({ format: 'jwk' }) as { n: string; e: string };
       return { kty: 'RSA', kid, n, e, alg: 'RS256', use: 'sig' };
     });
-    const result = await this.requireStore().putKeys(model, { version: set.version, issuer: set.issuer ?? null, keys });
+    const result = await this.requireStore().putKeys(
+      model,
+      { version: set.version, issuer: set.issuer ?? null, keys },
+      { exclusive: this.verifier.exclusiveKids },
+    );
     await this.loadKeys(model);
     return result;
   }
@@ -4317,6 +4368,7 @@ export class XcubeRuntime {
           files: resident.files,
           lane: this.lane,
           priority: Priority.Import,
+          model,
           probes: [],
           withCandidate: (fn) => fn({
             compile: async () => {

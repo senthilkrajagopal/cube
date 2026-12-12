@@ -212,4 +212,30 @@ describeWithDatabase('permissions and keys across instances', () => {
     expect(results.map((r) => r.outcome).sort()).toEqual(['conflict', 'replaced']);
     expect((await store.keys('race'))!.keys).toHaveLength(1);
   });
+
+  test('XCUBE_EXCLUSIVE_KIDS: a kid one model holds is refused in another, even pushed at once; off, it is shared', async () => {
+    const tenant = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const x = new XcubeRuntime(settings({ tokens: { ...DEFAULT_TOKENS, exclusiveKids: true } }), { logger: () => undefined, listenClient: null });
+    const y = new XcubeRuntime(settings({ tokens: { ...DEFAULT_TOKENS, exclusiveKids: true } }), { logger: () => undefined, listenClient: null });
+    await Promise.all([x.start(), y.start()]);
+    try {
+      expect((await x.putKeys('tenant-a', { version: 1, keys: [publicJwk(tenant.publicKey, 'ta')] })).outcome).toBe('replaced');
+      // Its own kid again, in a newer set: taken.
+      expect((await x.putKeys('tenant-a', { version: 2, keys: [publicJwk(tenant.publicKey, 'ta')] })).outcome).toBe('replaced');
+      // Another model's: refused, naming the kid, and nothing of the push stored.
+      const refused = await y.putKeys('tenant-b', { version: 1, keys: [publicJwk(tenant.publicKey, 'ta'), publicJwk(signer.publicKey, 'tb')] });
+      expect(refused).toMatchObject({ outcome: 'kid_in_use', kids: ['ta'], current: null });
+      expect(await store.keys('tenant-b')).toBeNull();
+      // Two models taking one new kid at once: exactly one gets it.
+      const both = await Promise.all([
+        x.putKeys('tenant-c', { version: 1, keys: [publicJwk(signer.publicKey, 'shared')] }),
+        y.putKeys('tenant-d', { version: 1, keys: [publicJwk(signer.publicKey, 'shared')] }),
+      ]);
+      expect(both.map((r) => r.outcome).sort()).toEqual(['kid_in_use', 'replaced']);
+      // Off (the default), a kid may be shared, and a token then names its model.
+      expect((await a.putKeys('tenant-e', { version: 1, keys: [publicJwk(tenant.publicKey, 'ta')] })).outcome).toBe('replaced');
+    } finally {
+      await Promise.all([x.stop(), y.stop()]);
+    }
+  });
 });

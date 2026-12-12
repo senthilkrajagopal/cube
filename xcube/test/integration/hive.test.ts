@@ -166,7 +166,7 @@ const FACTS: [number, string, string, string][] = [
     const req = request(slow());
     const running = failure(runs.run('m', target(), req));
     await new Promise((resolve) => { setTimeout(resolve, 3000); });
-    runs.cancelHere(req.runId);
+    runs.cancelHere('m', req.runId);
     const started = Date.now();
     expect((await running).code).toBe('cancelled');
     expect(Date.now() - started).toBeLessThan(10000);

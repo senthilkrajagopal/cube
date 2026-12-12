@@ -402,6 +402,29 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE ${s}.connections ADD COLUMN updates jsonb NOT NULL DEFAULT '[]'::jsonb;
     `,
   },
+  {
+    version: 17,
+    name: 'sql runs by model',
+    // Additive: older code notes its runs in sql_runs, as before. A cancel finds a
+    // run noted in the same table only, so during a rollout it reaches the
+    // instances of its own version.
+    minReader: 14,
+    sql: (s) => `
+      -- The SQL runner's runs, as sql_runs, but a run id one per model (wechart's tenancy):
+      -- two models' runs of the same id never meet.
+      CREATE TABLE ${s}.sql_model_runs (
+        model      text        NOT NULL,
+        run_id     text        NOT NULL,
+        instance   text        NOT NULL,
+        target     text        NOT NULL,
+        started_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz NOT NULL,
+        stopped_at timestamptz,
+        ends_by    timestamptz,
+        PRIMARY KEY (model, run_id)
+      );
+    `,
+  },
 ];
 
 /** The newest schema version this code knows. */

@@ -14,6 +14,11 @@ function digest(token: string): Buffer {
  * token both work during a rotation. Every configured token is compared, in
  * constant time. A user's token is refused here, as an admin token is on
  * Cube's own routes.
+ *
+ * With `XCUBE_PER_MODEL_CREDENTIALS`, no credential serves every model: a
+ * model's routes take only a service token naming it. An admin token, or a
+ * service token naming no model, serves only the routes of no model
+ * (credential keys, rewrap, DuckDB), which open no model's data.
  */
 export function adminAuth(tokens: string[], verifier?: TokenVerifier): RequestHandler {
   const digests = tokens.map(digest);
@@ -42,6 +47,14 @@ export function adminAuth(tokens: string[], verifier?: TokenVerifier): RequestHa
       res.status(401).set('WWW-Authenticate', 'Bearer realm="xcube"').json({
         error: 'The service credential or an xcube admin token is required',
         code: 'unauthorized',
+      });
+      return;
+    }
+    if (model === undefined && req.params.model !== undefined && verifier?.perModelCredentials) {
+      res.status(403).json({
+        error: 'This deployment takes only a service token naming this model on its routes (XCUBE_PER_MODEL_CREDENTIALS): '
+          + 'an admin token, or a service token naming no model, serves only the routes of no model',
+        code: 'model_credential_required',
       });
       return;
     }

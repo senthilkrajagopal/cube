@@ -90,6 +90,16 @@ export class TokenVerifier {
 
   public constructor(protected readonly settings: TokenSettings, protected readonly options: VerifierOptions) {}
 
+  /** No credential serves every model (`XCUBE_PER_MODEL_CREDENTIALS`): see `TokenSettings.perModelCredentials`. */
+  public get perModelCredentials(): boolean {
+    return this.settings.perModelCredentials === true;
+  }
+
+  /** A kid one model's key set holds is refused in another's (`XCUBE_EXCLUSIVE_KIDS`). */
+  public get exclusiveKids(): boolean {
+    return this.settings.exclusiveKids === true;
+  }
+
   /** A model's pushed key set, or `null` for none. Keys that no longer parse are skipped. */
   public setModelKeys(model: string, set: { version: number; issuer: string | null; keys: Record<string, unknown>[] } | null) {
     const before = this.models.get(model);
@@ -167,7 +177,12 @@ export class TokenVerifier {
     }
     const { kid } = header;
     if (this.service.has(kid)) {
-      return this.verifyService(token, kid);
+      const verified = this.verifyService(token, kid);
+      // Cube's API (jobs, introspection): a service token naming no model would serve every model's.
+      if (this.perModelCredentials && verified.securityContext[this.options.modelClaim()] === undefined) {
+        throw new TokenError(`A service token must name its model in ${this.options.modelClaim()} (XCUBE_PER_MODEL_CREDENTIALS)`);
+      }
+      return verified;
     }
     if (!this.byKid.has(kid)) {
       await this.options.missingKid(kid);

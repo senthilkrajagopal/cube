@@ -64,6 +64,9 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
   let server: http.Server;
   let otherServer: http.Server;
   let cubeStore: any;
+  let runtimeSettings: XcubeSettings;
+  /** The model's own rollup schema in Cube Store. */
+  let cs: string;
 
   const sql = async (text: string, database?: string) => {
     const at = new URL(DATABASE_URL!);
@@ -115,7 +118,8 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
     fs.writeFileSync(path.join(keysDir, `${key.kid}.check`), key.check);
     modelDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xcube-sql-runner-'));
 
-    runtime = new XcubeRuntime(settingsOf(), { logger: () => undefined });
+    runtimeSettings = settingsOf();
+    runtime = new XcubeRuntime(runtimeSettings, { logger: () => undefined });
     await runtime.start();
     const nodeEnv = process.env.NODE_ENV;
     process.env.NODE_ENV = 'production';
@@ -149,11 +153,17 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
     initAdminRoutes(otherApp, '/cubejs-api', other, () => undefined);
     otherServer = otherApp.listen(0);
 
+    // The model's own rollup schema: the only one its Cube Store runs read.
+    cs = await runtime.rollupSchemaOf(model);
     if (CUBESTORE) {
       cubeStore = new CubeStoreDriver({ host: csHost, port: Number(csPort) });
-      await cubeStore.query(`CREATE SCHEMA IF NOT EXISTS sqlr_${suffix}`, []);
-      await cubeStore.query(`CREATE TABLE sqlr_${suffix}.t (a int, b text)`, []);
-      await cubeStore.query(`INSERT INTO sqlr_${suffix}.t (a, b) VALUES (1, 'x'), (3, 'y'), (2, 'z')`, []);
+      await cubeStore.query(`CREATE SCHEMA IF NOT EXISTS ${cs}`, []);
+      await cubeStore.query(`CREATE TABLE ${cs}.t (a int, b text)`, []);
+      await cubeStore.query(`INSERT INTO ${cs}.t (a, b) VALUES (1, 'x'), (3, 'y'), (2, 'z')`, []);
+      // Another model's rollups, as Cube Store holds every model's.
+      await cubeStore.query(`CREATE SCHEMA IF NOT EXISTS sqlr_other_${suffix}`, []);
+      await cubeStore.query(`CREATE TABLE sqlr_other_${suffix}.secret (a int)`, []);
+      await cubeStore.query(`INSERT INTO sqlr_other_${suffix}.secret (a) VALUES (42)`, []);
     }
   });
 
@@ -164,7 +174,8 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
     await runtime?.stop();
     await core?.shutdown();
     if (cubeStore) {
-      await cubeStore.query(`DROP TABLE sqlr_${suffix}.t`, []).catch(() => undefined);
+      await cubeStore.query(`DROP TABLE ${cs}.t`, []).catch(() => undefined);
+      await cubeStore.query(`DROP TABLE sqlr_other_${suffix}.secret`, []).catch(() => undefined);
       await cubeStore.release();
     }
     fs.rmSync(modelDir, { recursive: true, force: true });
@@ -736,7 +747,7 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
   });
 
   (CUBESTORE ? test : test.skip)('Cube Store: a SELECT capped by its own LIMIT, its order kept; its cache, queue and SHOW refused', async () => {
-    const res = await admin('post', '/cubestore/sql', { runId: crypto.randomUUID(), sql: `SELECT a, b FROM sqlr_${suffix}.t ORDER BY a DESC`, maxRows: 2 }).expect(200);
+    const res = await admin('post', '/cubestore/sql', { runId: crypto.randomUUID(), sql: `SELECT a, b FROM ${cs}.t ORDER BY a DESC`, maxRows: 2 }).expect(200);
     expect(res.body).toMatchObject({
       columns: [{ name: 'a', type: null }, { name: 'b', type: null }],
       rows: [['3', 'y'], ['2', 'z']],
@@ -744,11 +755,11 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
       truncated: 'rows',
       statement: 'select',
     });
-    const all = await admin('post', '/cubestore/sql', { runId: crypto.randomUUID(), sql: `SELECT a FROM sqlr_${suffix}.t ORDER BY a LIMIT 10` }).expect(200);
+    const all = await admin('post', '/cubestore/sql', { runId: crypto.randomUUID(), sql: `SELECT a FROM ${cs}.t ORDER BY a LIMIT 10` }).expect(200);
     expect(all.body).toMatchObject({ rows: [['1'], ['2'], ['3']], truncated: null });
-    const explained = await admin('post', '/cubestore/sql', { runId: crypto.randomUUID(), sql: `EXPLAIN SELECT * FROM sqlr_${suffix}.t` }).expect(200);
+    const explained = await admin('post', '/cubestore/sql', { runId: crypto.randomUUID(), sql: `EXPLAIN SELECT * FROM ${cs}.t` }).expect(200);
     expect(explained.body.statement).toBe('explain');
-    for (const refused of ['SELECT * FROM system.cache', 'CACHE GET \'k\'', 'SHOW TABLES', `DROP TABLE sqlr_${suffix}.t`]) {
+    for (const refused of ['SELECT * FROM system.cache', 'CACHE GET \'k\'', 'SHOW TABLES', `DROP TABLE ${cs}.t`]) {
       const answer = await admin('post', '/cubestore/sql', { runId: crypto.randomUUID(), sql: refused }).expect(400);
       expect(answer.body.code).toBe('not_read_only');
     }
@@ -759,10 +770,46 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
     expect(catalogJoin.body).toMatchObject({ code: 'not_read_only', reason: 'cubestore_router_join' });
     await admin('post', '/cubestore/sql', { runId: crypto.randomUUID(), sql: 'SELECT table_name FROM information_schema.tables' }).expect(200);
     const tableJoin = await admin('post', '/cubestore/sql', {
-      runId: crypto.randomUUID(), sql: `SELECT count(*) AS n FROM sqlr_${suffix}.t a CROSS JOIN sqlr_${suffix}.t b`,
+      runId: crypto.randomUUID(), sql: `SELECT count(*) AS n FROM ${cs}.t a CROSS JOIN ${cs}.t b`,
     }).expect(200);
     expect(tableJoin.body.rows).toEqual([['9']]);
-    expect((await cubeStore.query(`SELECT count(*) AS n FROM sqlr_${suffix}.t`, []))[0].n).toBe('3');
+    expect((await cubeStore.query(`SELECT count(*) AS n FROM ${cs}.t`, []))[0].n).toBe('3');
+  });
+
+  (CUBESTORE ? test : test.skip)('Cube Store: a model\'s runs read only its own rollups; its catalog only where the deployment allows; its tables listed', async () => {
+    const cubeStoreRun = (statement: string) => admin('post', '/cubestore/sql', { runId: crypto.randomUUID(), sql: statement });
+    // Another model's table, read alone, joined, in a union, in a subquery, or explained: refused before it runs.
+    for (const beyond of [
+      `SELECT a FROM sqlr_other_${suffix}.secret`,
+      `SELECT t.a FROM ${cs}.t t JOIN sqlr_other_${suffix}.secret s ON t.a = s.a`,
+      `SELECT a FROM ${cs}.t UNION ALL SELECT a FROM sqlr_other_${suffix}.secret`,
+      `SELECT * FROM (SELECT a FROM sqlr_other_${suffix}.secret) x`,
+      `EXPLAIN SELECT a FROM sqlr_other_${suffix}.secret`,
+    ]) {
+      const answer = await cubeStoreRun(beyond).expect(403);
+      expect(answer.body).toMatchObject({ code: 'outside_model', reason: 'cubestore_outside_model' });
+      // Refused before it ran: no rows, nor any column of the other model's.
+      expect(answer.body.rows).toBeUndefined();
+      expect(answer.body.columns).toBeUndefined();
+    }
+    // Its own, and (by default, XCUBE_CUBESTORE_CATALOG=all) the catalog.
+    expect((await cubeStoreRun(`SELECT a FROM ${cs}.t ORDER BY a LIMIT 1`).expect(200)).body.rows).toEqual([['1']]);
+    await cubeStoreRun('SELECT table_name FROM information_schema.tables').expect(200);
+    // With XCUBE_CUBESTORE_CATALOG=own, the catalog, which names every model's tables, is refused too.
+    runtimeSettings.cubeStoreCatalog = 'own';
+    try {
+      for (const catalog of ['SELECT table_name FROM information_schema.tables', 'SELECT table_name FROM system.tables']) {
+        expect((await cubeStoreRun(catalog).expect(403)).body).toMatchObject({ code: 'outside_model' });
+      }
+      expect((await cubeStoreRun(`SELECT count(*) AS n FROM ${cs}.t`).expect(200)).body.rows).toEqual([['3']]);
+    } finally {
+      runtimeSettings.cubeStoreCatalog = 'all';
+    }
+    // Its own tables, listed without the catalog of every model.
+    const listed = await admin('get', '/cubestore/tables').expect(200);
+    expect(listed.body).toMatchObject({ model, schema: cs });
+    expect(listed.body.tables.map((t: any) => t.name)).toContain('t');
+    expect(JSON.stringify(listed.body)).not.toContain('secret');
   });
   /** Runs a slow statement with a run id, and cancels it once the database is on it. */
   const cancelled = async (name: string, slow: string) => {
@@ -776,9 +823,9 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
   };
 
   (CUBESTORE && CUBESTORE_TIMEOUT <= 30 ? test : test.skip)('Cube Store runs a stopped query on: stopping until it ends, as both instances see', async () => {
-    await cubeStoreQuery(`CREATE TABLE sqlr_${suffix}.big (a int)`);
-    await cubeStoreQuery(`INSERT INTO sqlr_${suffix}.big (a) VALUES ${Array.from({ length: 2000 }, (_x, i) => `(${i})`).join(', ')}`);
-    const slow = `SELECT count(*) AS n FROM sqlr_${suffix}.big a CROSS JOIN sqlr_${suffix}.big b CROSS JOIN sqlr_${suffix}.big c WHERE a.a + b.a + c.a = 7`;
+    await cubeStoreQuery(`CREATE TABLE ${cs}.big (a int)`);
+    await cubeStoreQuery(`INSERT INTO ${cs}.big (a) VALUES ${Array.from({ length: 2000 }, (_x, i) => `(${i})`).join(', ')}`);
+    const slow = `SELECT count(*) AS n FROM ${cs}.big a CROSS JOIN ${cs}.big b CROSS JOIN ${cs}.big c WHERE a.a + b.a + c.a = 7`;
     const state = async (runId: string, at: http.Server = server) => (await admin('get', `/sql/runs/${runId}`, undefined, at).expect(200)).body;
     const untilEnded = async (runId: string) => {
       for (let i = 0; i < CUBESTORE_TIMEOUT * 10 + 900 && (await state(runId)).state !== 'ended'; i++) {
@@ -827,7 +874,7 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
       await admin('post', '/cubestore/sql', { runId: quick, sql: 'SELECT 1 AS n' }).expect(200);
       expect(await state(quick)).toEqual({ model, runId: quick, state: 'ended' });
     } finally {
-      await cubeStoreQuery(`DROP TABLE sqlr_${suffix}.big`).catch(() => undefined);
+      await cubeStoreQuery(`DROP TABLE ${cs}.big`).catch(() => undefined);
     }
   });
 

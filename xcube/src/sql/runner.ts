@@ -80,7 +80,7 @@ export type SqlFailure = 'not_read_only' | 'several_statements' | 'timeout' | 'c
   | 'unknown_connection' | 'unknown_overlay' | 'run_in_progress' | 'busy' | 'invalid_parameters' | 'parameters_unsupported'
   | 'cap_unsupported' | 'not_select' | 'driver_unavailable'
   | 'procedure_not_allowed' | 'unknown_procedure' | 'procedure_unsupported' | 'invalid_arguments' | 'describe_unsupported'
-  | 'linked_run_unsupported' | 'updates_off' | 'update_not_allowed' | 'client_too_slow';
+  | 'linked_run_unsupported' | 'updates_off' | 'update_not_allowed' | 'client_too_slow' | 'outside_model';
 
 export class SqlRunError extends Error {
   public constructor(
@@ -261,6 +261,35 @@ export interface SqlSession {
 /** How a session opens: read-only, as every run's, or writable, as a linked run's (`linked.ts`). */
 export interface SessionOptions {
   writable?: boolean;
+  /** A model's Cube Store run: what its plan may read (`cubeStoreScanRefusal`). */
+  cubeStore?: CubeStoreScope;
+}
+
+/** What a model's Cube Store run may read: its own rollup schema, and Cube Store's catalog where `catalog` is set. */
+export interface CubeStoreScope {
+  schema: string;
+  catalog: boolean;
+}
+
+/** Cube Store's catalog: what names every model's tables. */
+const CUBESTORE_CATALOG = /^(information_schema|system)\./i;
+
+/**
+ * Why a Cube Store plan reads beyond its model, if it does: each table it
+ * scans must be in the model's own rollup schema, or, where the scope allows
+ * it, in Cube Store's catalog. A plan names each table it scans as
+ * `Scan <schema>.<table>`, in joins, unions and subqueries alike; a name it
+ * writes any other way (quoted) is beyond.
+ */
+export function cubeStoreScanRefusal(plan: string, scope: CubeStoreScope): string | null {
+  const names = [...plan.matchAll(/^\s*Scan\s+([^,\s]+)/gm)].map((match) => match[1]);
+  const beyond = names.find((name) => !name.startsWith(`${scope.schema}.`) && !(scope.catalog && CUBESTORE_CATALOG.test(name)));
+  if (beyond === undefined) {
+    return null;
+  }
+  return CUBESTORE_CATALOG.test(beyond)
+    ? `${beyond} names every model's tables, and this deployment reads only a model's own (XCUBE_CUBESTORE_CATALOG=own): list them with GET …/cubestore/tables`
+    : `${beyond} isn't this model's: a model's Cube Store runs read only its own rollups, in ${scope.schema}`;
 }
 
 /** A step's rows changed, its statements' counts together: `null` where none reported one. */
@@ -279,8 +308,12 @@ const noResultSet = (call: ProcedureCall) => new ProcedureError(
   'no_result_set',
 );
 
-/** Refuses a statement a database's own check found not to be one read (BigQuery's dry run, Cube Store's plan). */
-export type Refuse = (message: string, statement: string, reason?: string) => never;
+/**
+ * Refuses a statement a database's own check found not to be one read
+ * (BigQuery's dry run, Cube Store's plan): `not_read_only` unless `code`
+ * says otherwise (`outside_model`, a Cube Store plan reading beyond its model).
+ */
+export type Refuse = (message: string, statement: string, reason?: string, code?: 'outside_model') => never;
 
 export type SessionDialect = 'postgres' | 'redshift' | 'mysql' | 'snowflake' | 'bigquery' | 'mssql' | 'oracle' | 'dremio'
   | 'duckdb' | 'clickhouse' | 'trino' | 'athena' | 'cubestore' | 'hive' | 'impala' | 'db2' | 'teradata' | 'tdv';
@@ -1770,16 +1803,25 @@ export const ROUTER_JOIN_REFUSAL = 'Cube Store\'s router would run this query\'s
  * (`CUBESTORE_QUERY_TIMEOUT`) stops it. Its answer, on the connection kept
  * open, says when that is.
  */
-async function cubeStoreSession(driver: any, refuse: Refuse): Promise<SqlSession> {
+async function cubeStoreSession(driver: any, refuse: Refuse, scope?: CubeStoreScope): Promise<SqlSession> {
   let pending: Promise<any> | null = null;
   let killable = false;
+  const scoped = (plan: string, statement: string) => {
+    const beyond = scope ? cubeStoreScanRefusal(plan, scope) : null;
+    if (beyond) {
+      refuse(beyond, statement, 'cubestore_outside_model', 'outside_model');
+    }
+  };
   return {
     async run(sql, rows) {
-      if (!/^\s*explain\b/i.test(sql)) {
-        // Its plan says where it runs: a join on the router is refused; only work on select
-        // workers ends at Cube Store's timeout. A plan that can't be made fails as the query would.
+      const explain = /^\s*explain\b/i.test(sql);
+      if (!explain) {
+        // Its plan says where it runs and what it reads: a join on the router, and a table beyond the
+        // model, are refused; only work on select workers ends at Cube Store's timeout. A plan that
+        // can't be made fails as the query would.
         const answer: any = await driver.query(`EXPLAIN ${sql}`, []);
         const plan = String(answer?.[0]?.['logical plan'] ?? '');
+        scoped(plan, 'select');
         if (joinsOnRouter(plan)) {
           refuse(ROUTER_JOIN_REFUSAL, 'select', 'cubestore_router_join');
         }
@@ -1789,6 +1831,10 @@ async function cubeStoreSession(driver: any, refuse: Refuse): Promise<SqlSession
       }
       pending = Promise.resolve(driver.query(sql, []));
       const answer: any = await pending;
+      if (explain) {
+        // An EXPLAIN's answer is its plan: held to the model as a run is, before any of it is answered.
+        scoped(String(answer?.[0]?.['logical plan'] ?? ''), 'explain');
+      }
       const length = Number(answer?.length ?? 0);
       const names = length ? Object.keys(answer[0]) : [];
       rows.setColumns(names.map((name) => ({ name, type: null })));
@@ -1852,7 +1898,7 @@ export function openSession(
       // wechart's engine speaks DuckDB's SQL, from a service of its own.
       return driver instanceof EngineDriver ? engineSession(driver, caps) : duckdbSession(driver, caps);
     case 'cubestore':
-      return cubeStoreSession(driver, refuse);
+      return cubeStoreSession(driver, refuse, options.cubeStore);
     case 'hive':
     case 'impala':
       return hiveSession(driver, caps);

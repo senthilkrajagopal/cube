@@ -9,7 +9,7 @@ import type { LinkedPart } from './linked';
 import { ProcedureError, redactedCall, type ProcedureCall } from './procedures';
 import {
   DescribeUnsupported, describeWrapped, isTimeout, openSession, queryFailedReason, RowCollector, SqlRunError,
-  type CallOutcome, type SessionDialect, type SqlAnswer, type SqlCaps, type SqlColumn, type SqlRows, type SqlSession,
+  type CallOutcome, type CubeStoreScope, type SessionDialect, type SqlAnswer, type SqlCaps, type SqlColumn, type SqlRows, type SqlSession,
 } from './runner';
 
 /** What a run runs on: its dialect, and its own driver, built for it. */
@@ -19,6 +19,8 @@ export interface SqlTarget {
   label: string;
   /** A driver of the run's own, not yet connected, with the opened secrets its errors are redacted of. */
   build(caps: SqlCaps): Promise<{ driver: any; secrets: string[] }>;
+  /** A model's Cube Store run: what its plan may read. */
+  cubeStore?: CubeStoreScope;
 }
 
 export interface SqlRunRequest extends SqlCaps {
@@ -85,15 +87,15 @@ export function procedureFailure(e: ProcedureError, call: ProcedureCall): SqlRun
 export interface SqlRunRegistry {
   /** Notes a run as running here; `false` when a run of that id still runs. */
   startSqlRun(runId: string, model: string, instance: string, target: string, expiresAt: Date): Promise<boolean>;
-  endSqlRun(runId: string, instance: string): Promise<void>;
+  endSqlRun(runId: string, model: string, instance: string): Promise<void>;
   /** The instance running a model's run, while it runs. */
   sqlRunInstance(runId: string, model: string): Promise<string | null>;
   /** Tells the instance running a run to cancel it. */
   announceSqlCancel(model: string, runId: string, instance: string): Promise<void>;
   /** Notes a run as stopped but run on by the database (Cube Store), until `endsBy` at the latest when anything bounds it. */
-  stopSqlRun(runId: string, instance: string, endsBy: Date | null): Promise<void>;
+  stopSqlRun(runId: string, model: string, instance: string, endsBy: Date | null): Promise<void>;
   /** Keeps a stopping run's note while its instance follows it. */
-  touchSqlRun(runId: string, instance: string): Promise<void>;
+  touchSqlRun(runId: string, model: string, instance: string): Promise<void>;
   /** A model's run while it runs, or runs on stopped: `null` once it has ended. */
   sqlRunState(runId: string, model: string): Promise<{ stopped: boolean; endsBy: Date | null } | null>;
 }
@@ -146,6 +148,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<
     }),
   ]).finally(() => clearTimeout(timer));
 }
+
+/** A run's key here and in the store: its model's, then its id. A run id is one per model, not one per deployment. */
+const runKey = (model: string, runId: string) => `${model}/${runId}`;
 
 /**
  * The runs on this instance: each checked, noted while it runs, connected on
@@ -255,7 +260,8 @@ export class SqlRuns {
     // Stopped before anything ran: no rows, and no columns.
     const none: SqlRows = { columns: [], rows: [], rowCount: 0, truncated: 'stopped' };
 
-    if (this.local.has(request.runId) || this.stopping.has(request.runId)) {
+    const key = runKey(model, request.runId);
+    if (this.local.has(key) || this.stopping.has(key)) {
       throw fail('run_in_progress', `Run ${request.runId} is running`);
     }
     if (this.local.size >= this.maxRuns) {
@@ -284,7 +290,7 @@ export class SqlRuns {
       // A statement that won't stop is left to its connection's end; one nothing stops, at once.
       setTimeout(abandon, session?.ended ? 0 : CANCEL_GRACE_MS).unref?.();
     };
-    this.local.set(request.runId, { model, cancel: () => stop('cancelled') });
+    this.local.set(key, { model, cancel: () => stop('cancelled') });
     // A stopped run answers the rows it read before the stop, marked `stopped`; on Cube Store,
     // which runs the query on, when it ends at the latest.
     const stopped = (ranAt: number | null, read: SqlRows): SqlRunError => {
@@ -308,9 +314,9 @@ export class SqlRuns {
     try {
       try {
         built = await target.build(caps);
-        session = await withTimeout(openSession(dialect, built.driver, caps, (message, kind, why) => {
-          throw new SqlRunError('not_read_only', message, redactedSql, kind, null, null, null, why ?? null);
-        }), CONNECT_MS, 'Connecting');
+        session = await withTimeout(openSession(dialect, built.driver, caps, (message, kind, why, code) => {
+          throw new SqlRunError(code ?? 'not_read_only', message, redactedSql, kind, null, null, null, why ?? null);
+        }, { cubeStore: target.cubeStore }), CONNECT_MS, 'Connecting');
       } catch (e: any) {
         if (reason) {
           throw stopped(null, none);
@@ -394,12 +400,12 @@ export class SqlRuns {
         ...(described ? { columns: described.columns, describe: described.how } : {}),
       };
     } finally {
-      this.local.delete(request.runId);
+      this.local.delete(key);
       if (runsOn && session?.ended) {
         // Noted as stopping before the answer, for every instance; let go only once Cube Store has ended it.
         await this.runOn(model, request.runId, session, built, (runsOn as { endsBy: Date | null }).endsBy);
       } else {
-        await this.letGo(request.runId, session, built);
+        await this.letGo(model, request.runId, session, built);
       }
     }
   }
@@ -432,7 +438,8 @@ export class SqlRuns {
       code, message, current.redactedSql, current.statement, durationMs,
     ).at(current.part, current.index);
 
-    if (this.local.has(plan.runId) || this.stopping.has(plan.runId)) {
+    const key = runKey(model, plan.runId);
+    if (this.local.has(key) || this.stopping.has(key)) {
       throw fail('run_in_progress', `Run ${plan.runId} is running`);
     }
     if (this.local.size >= this.maxRuns) {
@@ -460,7 +467,7 @@ export class SqlRuns {
       session?.cancel().catch(() => undefined);
       setTimeout(abandon, CANCEL_GRACE_MS).unref?.();
     };
-    this.local.set(plan.runId, { model, cancel: () => stop('cancelled') });
+    this.local.set(key, { model, cancel: () => stop('cancelled') });
     const stopped = (ranAt: number | null) => (reason === 'timeout'
       ? fail('timeout', `The run went past ${elapsed(plan.timeoutMs)} and was stopped; its transaction was rolled back`, ranAt === null ? null : Date.now() - ranAt)
       : fail('cancelled', 'The run was cancelled; its transaction was rolled back', ranAt === null ? null : Date.now() - ranAt));
@@ -602,21 +609,21 @@ export class SqlRuns {
         steps,
       };
     } finally {
-      this.local.delete(plan.runId);
+      this.local.delete(key);
       // Uncommitted, closing rolls back.
-      await this.letGo(plan.runId, session, built);
+      await this.letGo(model, plan.runId, session, built);
     }
   }
 
   /** Closes a run's connection, lets its driver go, and notes its end. */
-  protected async letGo(runId: string, session: SqlSession | null, built: { driver: any; secrets: string[] } | null) {
+  protected async letGo(model: string, runId: string, session: SqlSession | null, built: { driver: any; secrets: string[] } | null) {
     // A connection that won't let go never holds the answer.
     await withTimeout(Promise.resolve(session?.close()), CLOSE_MS, 'Closing').catch(() => undefined);
     await withTimeout(Promise.resolve(built?.driver?.release?.()), CLOSE_MS, 'Releasing').catch(() => undefined);
     if (built) {
       built.secrets.length = 0;
     }
-    await this.note(runId, this.registry()?.endSqlRun(runId, this.instanceId), 'Noting its end', 'xcube: could not note a SQL run\'s end');
+    await this.note(runId, this.registry()?.endSqlRun(runId, model, this.instanceId), 'Noting its end', 'xcube: could not note a SQL run\'s end');
   }
 
   /** A note in the store, waited on for `noteMs` at most: a store that doesn't answer never holds a run's answer. */
@@ -632,14 +639,15 @@ export class SqlRuns {
    * have at the latest. Its connection stays open to hear that answer.
    */
   protected async runOn(model: string, runId: string, session: SqlSession, built: { driver: any; secrets: string[] } | null, endsBy: Date | null) {
-    this.stopping.set(runId, { model, endsBy });
+    const key = runKey(model, runId);
+    this.stopping.set(key, { model, endsBy });
     const registry = this.registry();
-    await this.note(runId, registry?.stopSqlRun(runId, this.instanceId, endsBy), 'Noting it as stopping', 'xcube: could not note a SQL run as stopping');
+    await this.note(runId, registry?.stopSqlRun(runId, model, this.instanceId, endsBy), 'Noting it as stopping', 'xcube: could not note a SQL run as stopping');
     (async () => {
       let timer: NodeJS.Timeout | undefined;
       // Kept while followed: a stopped instance's note lapses within minutes, as it no longer knows.
       const touch = setInterval(() => {
-        registry?.touchSqlRun(runId, this.instanceId).catch(() => undefined);
+        registry?.touchSqlRun(runId, model, this.instanceId).catch(() => undefined);
       }, TOUCH_MS);
       touch.unref?.();
       await Promise.race([
@@ -651,19 +659,20 @@ export class SqlRuns {
       ]);
       clearTimeout(timer);
       clearInterval(touch);
-      this.stopping.delete(runId);
-      await this.letGo(runId, session, built);
+      this.stopping.delete(key);
+      await this.letGo(model, runId, session, built);
       this.log('xcube: SQL run ended in the database', { model, runId });
     })().catch((e) => this.log('xcube: a stopped SQL run could not be followed to its end', { runId, error: e.message }));
   }
 
   /** Where a model's run is when it runs, or runs on stopped, on this instance: `null` when neither, without asking the store. */
   public stateHere(model: string, runId: string): SqlRunState | null {
-    if (this.local.get(runId)?.model === model) {
+    const key = runKey(model, runId);
+    if (this.local.has(key)) {
       return { state: 'running' };
     }
-    const onward = this.stopping.get(runId);
-    if (onward?.model === model) {
+    const onward = this.stopping.get(key);
+    if (onward) {
       return { state: 'stopping', ...(onward.endsBy ? { endsBy: onward.endsBy.toISOString() } : {}) };
     }
     return null;
@@ -674,10 +683,6 @@ export class SqlRuns {
     const here = this.stateHere(model, runId);
     if (here) {
       return here;
-    }
-    if (this.local.has(runId) || this.stopping.has(runId)) {
-      // Another model's run of that id: this one's has ended, or never was.
-      return { state: 'ended' };
     }
     const found = await this.registry()?.sqlRunState(runId, model);
     if (!found) {
@@ -692,15 +697,13 @@ export class SqlRuns {
    * `cancelled`.
    */
   public async cancel(model: string, runId: string): Promise<{ found: boolean }> {
-    if (this.stopping.get(runId)?.model === model) {
+    const key = runKey(model, runId);
+    if (this.stopping.has(key)) {
       // Stopped already; Cube Store runs it on, and nothing more stops it.
       return { found: true };
     }
-    const here = this.local.get(runId);
+    const here = this.local.get(key);
     if (here) {
-      if (here.model !== model) {
-        return { found: false };
-      }
       here.cancel();
       return { found: true };
     }
@@ -713,8 +716,8 @@ export class SqlRuns {
     return { found: true };
   }
 
-  /** Another instance asked this one to cancel a run. */
-  public cancelHere(runId: string) {
-    this.local.get(runId)?.cancel();
+  /** Another instance asked this one to cancel a model's run. */
+  public cancelHere(model: string, runId: string) {
+    this.local.get(runKey(model, runId))?.cancel();
   }
 }
