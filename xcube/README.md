@@ -1162,6 +1162,18 @@ Pool sizes and timeouts still come from the environment.
   - Errors from a connection's driver reach Cube with its secrets taken out.
   - Releasing an orchestrator releases these drivers, but `/livez` doesn't
     test them.
+  - **A pool can't spin on a failing create.** Cube's drivers over
+    `generic-pool` (Oracle, MySQL) create again at once for a request still
+    waiting when a create fails. A create that fails without I/O (Oracle's
+    thin driver refusing a connect string it can't read, such as Spotfire's
+    `host:port:SID`) would loop without yielding, starve every timer, and
+    fill the heap until Node runs out of memory. xcube answers each failed
+    create only after a delay (250 ms, doubling to 5 s, reset by a
+    success), so the pool's acquire timeout ends the request after a few
+    attempts. A connection test or a driver build then fails with the
+    create's own error (`NJS-515: … easy connect …`), not the pool's
+    timeout. Oracle takes `host:port/service_name`, or a `(DESCRIPTION=…)`
+    with `(CONNECT_DATA=(SID=…))` for a SID.
   - Any other data source is `cube.js`'s `driverFactory`, which must return
     configs, not drivers, or Cube's from its environment.
 - **Orchestrators.** A model with connections has its own orchestrator

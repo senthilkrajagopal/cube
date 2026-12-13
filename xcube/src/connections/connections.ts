@@ -5,6 +5,7 @@ import { CredentialError, type CredentialKeys } from '../credentials/credentials
 import type { RevisionStore, StoredConnection } from '../store/revisions';
 import { DRIVERS, isDriverType, type DriverType, type Fields } from './drivers';
 import { SwitchableDriver } from './switchable';
+import { guardPoolCreate, poolFailure } from './pool-guard';
 import { identityOf as identityWith, principalSecrets } from './aliases';
 
 /** A connection as the client pushes or tests it. */
@@ -344,8 +345,9 @@ export class Connections {
         ...(options.maxPoolSize ? { maxPoolSize: options.maxPoolSize } : {}),
         ...options.config,
       };
+      // A pool that can't spin on a create that fails at once (Oracle's connect string it can't read).
       return {
-        driver: spec.make ? spec.make(config) : CubejsServerCore.createDriver(spec.cubeType as any, config as any),
+        driver: guardPoolCreate(spec.make ? spec.make(config) : CubejsServerCore.createDriver(spec.cubeType as any, config as any)),
         secrets: values,
         cubeType: DRIVERS[driver].cubeType,
       };
@@ -409,8 +411,9 @@ export class Connections {
     try {
       await withTimeout(Promise.resolve(built.driver.testConnection()), 30000, 'Connecting');
       return built;
-    } catch (e: any) {
-      await Promise.resolve(built.driver.release?.()).catch(() => undefined);
+    } catch (caught: any) {
+      const e: any = poolFailure(built.driver, caught);
+      await withTimeout(Promise.resolve(built.driver.release?.()), 30000, 'Releasing').catch(() => undefined);
       throw new ConnectionError(redact(String(e?.message ?? e), built.secrets));
     }
   }
@@ -658,14 +661,16 @@ export class Connections {
     const configured = await step('config', () => {
       const spec = DRIVERS[validated!.driver];
       const config = { ...spec.config(validated!.fields, input.authMethod, secrets), dataSource: 'xcube_connection_test', maxPoolSize: 1 };
-      driver = spec.make ? spec.make(config) : CubejsServerCore.createDriver(spec.cubeType as any, config as any);
+      driver = guardPoolCreate(spec.make ? spec.make(config) : CubejsServerCore.createDriver(spec.cubeType as any, config as any));
     }, values);
     try {
       if (!configured) {
         skip('connect', 'schemas');
         return { ok: false, checks };
       }
-      const connected = await step('connect', () => withTimeout(Promise.resolve(driver.testConnection()), 30000, 'Connecting'), values);
+      // A pool whose create kept failing answers that failure, not its own timeout.
+      const connected = await step('connect', () => withTimeout(Promise.resolve(driver.testConnection()), 30000, 'Connecting')
+        .catch((e) => { throw poolFailure(driver, e); }), values);
       if (!connected) {
         skip('schemas');
       } else if (typeof driver.getSchemas === 'function') {
@@ -675,7 +680,8 @@ export class Connections {
       }
       return { ok: checks.every((c) => c.status !== 'failed'), checks };
     } finally {
-      await Promise.resolve(driver?.release?.()).catch(() => undefined);
+      // A pool still waiting on a create is drained once its acquire times out: never held past that.
+      await withTimeout(Promise.resolve(driver?.release?.()), 30000, 'Releasing').catch(() => undefined);
       values.length = 0;
     }
   }
