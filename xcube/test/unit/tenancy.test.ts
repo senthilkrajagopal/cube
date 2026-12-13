@@ -20,7 +20,7 @@ const sign = (key: crypto.KeyObject, kid: string, payload: Record<string, unknow
 );
 
 describe('a model\'s Cube Store runs: what their plan may read', () => {
-  // Plans as Cube Store 1.8.21 answers EXPLAIN.
+  // Plans as Cube Store 1.8.21 and 1.8.40 answer EXPLAIN.
   const own = { schema: 'prod_pre_aggregations_a_0123456789ab', catalog: true };
   const scan = (name: string) => `Scan ${name}, source: CubeTable(index: default:1:[1]), fields: *`;
 
