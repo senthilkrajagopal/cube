@@ -91,7 +91,7 @@ docker run -d --name "$NAME" --network "$DOCKER_NETWORK" "${publish[@]}" --user 
   -e CUBEJS_DB_TYPE=postgres -e CUBEJS_DB_HOST="$PG_HOST" -e CUBEJS_DB_NAME=test \
   -e CUBEJS_DB_USER=test -e CUBEJS_DB_PASS=test \
   -e CUBEJS_API_SECRET="$API_SECRET" -e CUBEJS_DEV_MODE=false \
-  -e CUBEJS_CACHE_AND_QUEUE_DRIVER=memory -e CUBEJS_TELEMETRY=false \
+  -e CUBEJS_CACHE_AND_QUEUE_DRIVER=memory -e CUBEJS_TELEMETRY=false -e XCUBE_METRICS_PORT=9464 \
   "$IMAGE" >/dev/null
 
 for _ in $(seq 1 90); do
@@ -196,12 +196,13 @@ status="$(cubesql "$(node "$keys/tokens.js" user g_sub "$revision")")"
 [ "$status" = 200 ] && grep -q '{"data":\[\["84"\]\]}' /tmp/xcube-cubesql.json || { echo "/v1/cubesql for g_sub answered $status: $(cat /tmp/xcube-cubesql.json)"; exit 1; }
 status="$(cubesql "$(node "$keys/tokens.js" user nobody "$revision")")"
 [ "$status" = 403 ] && grep -q 'None of these groups reaches folder' /tmp/xcube-cubesql.json || { echo "/v1/cubesql for nobody answered $status: $(cat /tmp/xcube-cubesql.json)"; exit 1; }
-# Every listening TCP socket in the container (state 0A), by port: only the REST port. Docker's
+# Every listening TCP socket in the container (state 0A), by port: only the REST port, and the
+# metrics port this check sets (XCUBE_METRICS_PORT=9464, `24F8`): no SQL wire port. Docker's
 # embedded DNS on a user-defined network (127.0.0.11, `0B00007F`) listens in it too, and isn't ours.
 listening="$(docker exec "$NAME" cat /proc/net/tcp /proc/net/tcp6 \
   | awk '$4 == "0A" && $2 !~ /^0B00007F:/ { split($2, a, ":"); print a[2] }' | sort -u | tr '\n' ' ')"
-[ "$listening" = "0FA0 " ] || { echo "the container listens on (hex ports): $listening"; exit 1; }
-echo "SQL API check passed: /v1/cubesql answers g_sub and refuses the rest, and only port 4000 listens."
+[ "$listening" = "0FA0 24F8 " ] || { echo "the container listens on (hex ports): $listening"; exit 1; }
+echo "SQL API check passed: /v1/cubesql answers g_sub and refuses the rest, and only ports 4000 and the metrics port listen."
 
 # Slice 5: a workspace's change pushed as an overlay, previewed by a token naming it.
 tripled_item='{"folderId": "fsub", "name": "doubled", "kind": "cube", "yaml": "cubes:\n  - name: doubled\n    sql: \"SELECT id, amount * 3 AS amount FROM {serving_check.sql()}\"\n    measures:\n      - name: total\n        sql: amount\n        type: sum\n"}'
@@ -270,6 +271,29 @@ status="$(signed POST /connections/test '{"driver": "db2", "authMethod": "passwo
 [ "$status" = 503 ] && grep -q '"code":"driver_unavailable"' /tmp/xcube-admin.json \
   || { echo "a db2 connection test without its jar answered $status: $(cat /tmp/xcube-admin.json)"; exit 1; }
 echo "Drivers check passed: hive and impala are listed, available; db2 unavailable, its connection test refused driver_unavailable."
+
+# Prometheus metrics on their own port (wechart's X1–X8), read inside the container: every family the
+# checks above should have moved, and Cube's API port without them.
+docker exec "$NAME" node -e '
+  fetch("http://127.0.0.1:9464/metrics").then(async (r) => { process.stdout.write(`status ${r.status}\n${await r.text()}`); })
+    .catch((e) => { console.log(`failed ${e.message}`); process.exit(1); });
+' > /tmp/xcube-metrics.txt || { echo "the metrics port didn't answer: $(head -c 300 /tmp/xcube-metrics.txt)"; exit 1; }
+grep -q '^status 200' /tmp/xcube-metrics.txt || { echo "the metrics port answered: $(head -c 300 /tmp/xcube-metrics.txt)"; exit 1; }
+for family in 'xcube_build_info{version="[^"]*",commit="[^"]*",cube_version="[^"]*",role="api"} 1' \
+  'xcube_process_cpu_seconds_total' 'xcube_nodejs_eventloop_lag_seconds' 'xcube_nodejs_heap_size_used_bytes' \
+  'xcube_http_requests_total{model="[^"]*",route="/cubejs-api/v1/load",method="POST",status_class="2xx"}' \
+  'xcube_http_requests_total{model="[^"]*",route="/cubejs-api/v1/semantic/models/:model/connections/:name/sql",method="POST",status_class="2xx"}' \
+  'xcube_queries_total{model="[^"]*",datasource="[^"]*",datasource_kind="postgres",queue_kind="query",outcome="ok"}' \
+  'xcube_load_results_total{model="[^"]*",served_from="source"}' \
+  'xcube_sql_runs_total{model="[^"]*",kind="sql",outcome="ok"}' 'xcube_sql_runs_total{model="[^"]*",kind="sql",outcome="refused"}' \
+  'xcube_model_compiles_total{model="[^"]*",kind="activate",outcome="ok"}' \
+  'xcube_token_verifications_total{model="[^"]*",role="user",outcome="ok"}' \
+  'xcube_compiled_models' 'xcube_query_duration_seconds_bucket' 'xcube_queue_wait_seconds_bucket'; do
+  grep -qE "^${family}" /tmp/xcube-metrics.txt || { echo "the metrics hold no ${family}: $(grep -c . /tmp/xcube-metrics.txt) lines"; grep -E '^xcube_(http|quer|load|sql|model|token)' /tmp/xcube-metrics.txt | head -20; exit 1; }
+done
+status="$(curl -s -o /dev/null -w '%{http_code}' "$CUBE_URL/metrics")"
+[ "$status" != 200 ] || { echo "Cube's API port answered /metrics"; exit 1; }
+echo "Metrics check passed: $(grep -c '^xcube_' /tmp/xcube-metrics.txt) series on port 9464, every expected family among them, none on Cube's port."
 
 # Hive (wechart's db_support R4 test 3), when given a HiveServer2 the container reaches as
 # HIVE_HOST (host:port, SASL PLAIN as `hive`, no password), where `hive` may create a table.

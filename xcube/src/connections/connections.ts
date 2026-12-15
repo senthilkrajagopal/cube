@@ -5,7 +5,7 @@ import { CredentialError, type CredentialKeys } from '../credentials/credentials
 import type { RevisionStore, StoredConnection } from '../store/revisions';
 import { DRIVERS, isDriverType, type DriverType, type Fields } from './drivers';
 import { SwitchableDriver } from './switchable';
-import { guardPoolCreate, poolFailure } from './pool-guard';
+import { guardPoolCreate, poolFailure, poolStateOf } from './pool-guard';
 import { identityOf as identityWith, principalSecrets } from './aliases';
 
 /** A connection as the client pushes or tests it. */
@@ -231,6 +231,38 @@ export class Connections {
     return read;
   }
 
+  /**
+   * Each data source name the models read, as last read here, with Cube's
+   * driver type: what a queue's data source is named by in the metrics.
+   */
+  public dataSourceKinds(): Map<string, string> {
+    const kinds = new Map<string, string>();
+    for (const { connections } of this.byModel.values()) {
+      for (const [name, connection] of connections) {
+        kinds.set(name, isDriverType(connection.driver) ? DRIVERS[connection.driver].cubeType : String(connection.driver));
+      }
+    }
+    return kinds;
+  }
+
+  /** Each live connection's pool, summed by `<model>/<name>`: connections in use, idle, and acquires waiting. */
+  public poolStates(): Map<string, { active: number; idle: number; pending: number }> {
+    const states = new Map<string, { active: number; idle: number; pending: number }>();
+    for (const [key, entries] of this.live) {
+      for (const entry of entries) {
+        const state = entry.switchable.isRemoved ? null : poolStateOf(entry.switchable.driver);
+        if (state) {
+          const sum = states.get(key) ?? { active: 0, idle: 0, pending: 0 };
+          sum.active += state.active;
+          sum.idle += state.idle;
+          sum.pending += state.pending;
+          states.set(key, sum);
+        }
+      }
+    }
+    return states;
+  }
+
   /** Cube's driver type of a model's data source, when it is a connection. */
   public async typeOf(model: string, name: string): Promise<string | undefined> {
     const connection = (await this.of(model)).get(name);
@@ -347,7 +379,7 @@ export class Connections {
       };
       // A pool that can't spin on a create that fails at once (Oracle's connect string it can't read).
       return {
-        driver: guardPoolCreate(spec.make ? spec.make(config) : CubejsServerCore.createDriver(spec.cubeType as any, config as any)),
+        driver: guardPoolCreate(spec.make ? spec.make(config) : CubejsServerCore.createDriver(spec.cubeType as any, config as any), undefined, spec.cubeType),
         secrets: values,
         cubeType: DRIVERS[driver].cubeType,
       };
@@ -661,7 +693,7 @@ export class Connections {
     const configured = await step('config', () => {
       const spec = DRIVERS[validated!.driver];
       const config = { ...spec.config(validated!.fields, input.authMethod, secrets), dataSource: 'xcube_connection_test', maxPoolSize: 1 };
-      driver = guardPoolCreate(spec.make ? spec.make(config) : CubejsServerCore.createDriver(spec.cubeType as any, config as any));
+      driver = guardPoolCreate(spec.make ? spec.make(config) : CubejsServerCore.createDriver(spec.cubeType as any, config as any), undefined, spec.cubeType);
     }, values);
     try {
       if (!configured) {

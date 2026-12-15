@@ -13,6 +13,8 @@ import { OrchestratorStorage } from '@cubejs-backend/server-core/dist/src/core/O
 
 import { stoppableExternal, stoppableSource } from './builds/stop';
 import { CatalogQueues } from './catalog/queue';
+import { modelLabel } from './metrics/cube-events';
+import { counter, gauge, type Outcome } from './metrics/registry';
 import { Connections } from './connections/connections';
 import { EngineDriver } from './connections/engine';
 import { globalRuntime, runtimeOf } from './config';
@@ -316,20 +318,29 @@ export class XcubeServerCore extends CubejsServerCore implements ServingCore {
       return super.runScheduledRefresh(context, queryingOptions);
     }
     runtime.hold(revision);
+    // Counted by how it ended (wechart's X6): finished `ok`; stopped waiting on builds still running
+    // (the next run waits on them) `timeout`; failed `error`.
+    let outcome: Outcome = 'error';
     try {
       const result: any = await super.runScheduledRefresh(context, { ...queryingOptions, throwErrors: true });
       runtime.noteRefreshRun(context, Boolean(result?.finished));
+      outcome = result?.finished ? 'ok' : 'timeout';
       return result;
     } catch (e: any) {
       // Builds still running when the run stopped waiting: the next run waits on them.
       const waiting = e?.error === 'Continue wait';
       runtime.noteRefreshRun(context, false, waiting ? undefined : e);
+      outcome = waiting ? 'timeout' : 'error';
       if (queryingOptions?.throwErrors) {
         throw e;
       }
       return { finished: false };
     } finally {
       runtime.release(revision);
+      const model = modelLabel(runtime.modelOfContext(context), runtime.followedModels());
+      counter('xcube_refresh_runs_total', 'Scheduled refresh runs, by model and how they ended', ['model', 'outcome']).inc({ model, outcome });
+      gauge('xcube_refresh_last_run_timestamp_seconds', 'When a model\'s last scheduled refresh run ended (Unix seconds)', ['model'])
+        .set({ model }, Date.now() / 1000);
     }
   }
 }

@@ -76,6 +76,8 @@ import { admits, type Permissions } from '../security/gate';
 import { foldersOfFiles, withGate } from '../security/marker';
 import { KeyError, keySetOf, TokenError, tokenParts } from '../security/tokens';
 import { ROLE_KEY, TokenVerifier } from '../security/verifier';
+import { modelLabel } from '../metrics/cube-events';
+import { counter, histogram, type Outcome } from '../metrics/registry';
 import { CompileLane, LaneBusyError, Priority } from './lane';
 import { RevisionListener, type ListenClient, type Notice } from './listener';
 import {
@@ -1355,13 +1357,26 @@ export class XcubeRuntime {
     }
     let securityContext: Record<string, unknown>;
     if (alg === 'RS256') {
+      // Counted and timed (wechart's X7): a model's key lookup, and the signature's check.
+      const started = process.hrtime.bigint();
+      let outcome: Outcome = 'ok';
+      let role = 'unknown';
+      let model: string | undefined;
       try {
         ({ securityContext } = await this.verifier.verify(authorization));
+        role = String(securityContext[ROLE_KEY] ?? 'unknown');
+        model = this.modelOfContext({ securityContext });
       } catch (e: any) {
+        outcome = e instanceof TokenError || e instanceof KeyError ? 'refused' : 'error';
         if (e instanceof TokenError || e instanceof KeyError) {
           throw new CubejsHandlerError(403, 'Forbidden', `Invalid token: ${e.message}`);
         }
         throw e;
+      } finally {
+        const labels = { model: modelLabel(model, this.followedModels()), role, outcome };
+        counter('xcube_token_verifications_total', 'RS256 tokens verified on Cube\'s API, by model, role and outcome', ['model', 'role', 'outcome']).inc(labels);
+        histogram('xcube_token_verification_duration_seconds', 'How long a token took to verify, its model\'s keys read again included', ['model', 'role', 'outcome'])
+          .observe(labels, Number(process.hrtime.bigint() - started) / 1e9);
       }
     } else {
       await cubes(req, authorization);
@@ -1963,6 +1978,16 @@ export class XcubeRuntime {
   }
 
   // ----------------------------------------------------------- connections
+
+  /** The models this process follows: what a metric's `model` label may be. */
+  public followedModels(): string[] {
+    return [...this.models.keys()];
+  }
+
+  /** Compiled revisions held here, overlays' and those in their grace period included: for the metrics. */
+  public get compiledCount(): number {
+    return this.served.size;
+  }
 
   /** The model a context (a request's, or a driver's) names, or none; never throws. */
   public modelOfContext(context: any): string | undefined {

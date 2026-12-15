@@ -229,6 +229,7 @@ In both modes:
 | `XCUBE_COMPILE_WAIT_MS` | `120000` | How long one may wait |
 | `XCUBE_CATCH_UP_MS` | `10000` | How long a request naming a newer revision waits for it |
 | `XCUBE_CUBESTORE_CATALOG` | `all` | What a model's Cube Store SQL run may read beyond its own rollup schema: Cube Store's catalog (`information_schema`, `system`), which names every model's tables (`all`), or nothing (`own`; list the model's tables with `GET …/cubestore/tables`). Another model's rollups are refused either way |
+| `XCUBE_METRICS_PORT` | unset | Prometheus metrics: `GET /metrics` on this port, without auth, in the API instances and the refresh worker; off when unset. Never Cube's API port (see Metrics) |
 | `XCUBE_MAX_SQL_RUNS` | `16` | The most SQL runs and exports one instance holds at once (1 to 1,000); more answer `503 busy`. Each holds up to its byte cap of rows (an export streams), and a JDBC one a thread of Node's pool (`UV_THREADPOOL_SIZE`) while it waits on the database |
 | `XCUBE_CUBESTORE_QUERY_TIMEOUT` | `120` | Cube Store's own query timeout in seconds, as set on it (`CUBESTORE_QUERY_TIMEOUT`): when a stopped SQL run that Cube Store runs on ends at the latest |
 | `XCUBE_ALLOW_POD_ROLE` | unset | `true` lets Athena and DuckDB S3 connections sign in as the Cube pods' own AWS role (`pod-role`). Unset, they must carry an access key |
@@ -2484,6 +2485,55 @@ else `CUBEJS_ROLLUP_ONLY`, as Cube resolves it. Cube itself reports it
 nowhere. Instances may differ: it is the answering one's. `null` where no
 Cube is attached. In that mode, a query no pre-aggregation serves is refused
 with *No pre-aggregation table has been built for this query yet*.
+
+## Metrics
+
+With `XCUBE_METRICS_PORT` set (9464 by convention), each process, API
+instance and refresh worker alike, answers `GET /metrics` on that port in
+Prometheus' text format, without auth: the port is for the cluster's scraper
+alone, and Cube's API port never serves it. Cube Core exposes no metrics of
+its own; xcube counts what Cube logs (`src/metrics/cube-events.ts`), and its
+own work. Cube Store's metrics are its own StatsD packets (its select
+workers send theirs too), for a `statsd_exporter`.
+
+- **Labels.** `model` is the model a request, query or run is for: a
+  Spotfire instance under multi-tenancy. It is one this process follows,
+  `none` when nothing names one, and `other` for any else, so it stays
+  bounded. A query of a model without connections runs on Cube's shared
+  orchestrator, whose queue names no model: `none`. `datasource` is the data
+  source's name, never query text, SQL or a security context. `outcome` is
+  one of `ok`, `refused`, `error`, `timeout`, `cancelled`. Prometheus adds its
+  own `instance`: the pod it scraped.
+- **Buckets.** Durations in seconds: 0.005 to 300 s for requests, queries,
+  compiles and runs; 1 s to 6 h for pre-aggregation builds.
+
+| Family | Labels | What |
+| --- | --- | --- |
+| `xcube_build_info` | `version`, `commit`, `cube_version`, `role` (`api`, `refresh_worker`) | 1 |
+| `xcube_process_*`, `xcube_nodejs_*` | | Node's own: CPU, memory, heap, GC, event-loop lag (prom-client's defaults) |
+| `xcube_http_requests_total`, `xcube_http_request_duration_seconds` | `model`, `route`, `method`, `status_class` | Every request on Cube's API port, by Express's route template (`/cubejs-api/v1/load`, `/cubejs-api/v1/semantic/models/:model/connections/:name/sql`); `unmatched` for none |
+| `xcube_http_requests_in_flight` | | Requests being answered |
+| `xcube_queries_total`, `xcube_query_duration_seconds` | `model`, `datasource`, `datasource_kind`, `queue_kind`, `outcome` | Queries Cube ran through its queues (`Performing query completed`, `Error while querying`); `queue_kind` is `query`, `pre_aggregation` or `other` (Cube Store reads); the histogram without `datasource` |
+| `xcube_queue_wait_seconds` | `model`, `queue_kind` | A query's wait in its queue (`timeInQueue`) |
+| `xcube_queue_size`, `xcube_queue_active` | `model`, `queue_kind`, `datasource` | A queue's size as Cube last reported it; its queries running on this process |
+| `xcube_continue_wait_total` | `model` | Requests answered `Continue wait` |
+| `xcube_load_results_total` | `model`, `served_from` | `/load` requests answered: from a `pre_aggregation`, from the `cache` (the query found, never missed), or from the `source` |
+| `xcube_query_cache_lookups_total` | `result` (`hit`, `miss`) | A request's main query looked up in Cube's result cache |
+| `xcube_driver_pool_connections` | `model`, `datasource`, `state` (`active`, `idle`, `pending`) | Each live data source's pool, read at the scrape: generic-pool (Oracle, MySQL, PostgreSQL, Redshift), SQL Server's, and xcube's JDBC pool |
+| `xcube_driver_pool_acquire_seconds` | `datasource_kind` | A wait for a connection, generic-pool drivers only (SQL Server's pool, the JDBC pool and drivers without one aren't timed) |
+| `xcube_refresh_runs_total` | `model`, `outcome` | Scheduled refresh runs: finished `ok`; stopped waiting on builds still running `timeout`; failed `error` |
+| `xcube_refresh_last_run_timestamp_seconds` | `model` | When a model's last refresh run ended |
+| `xcube_pre_aggregation_builds_total`, `xcube_pre_aggregation_build_duration_seconds` | `model`, `outcome` | Build queries of the pre-aggregation queues, 1 s to 6 h buckets |
+| `xcube_model_compiles_total`, `xcube_model_compile_duration_seconds` | `model`, `kind` (`activate`, `import`, `check`), `outcome` | Compiles in the compile lane, the wait for it not counted; a check that found errors is `refused`, as is one the full lane turned away |
+| `xcube_compiled_models` | | Compiled revisions held: served, in their grace period, and overlays' |
+| `xcube_changesets_total`, `xcube_changeset_duration_seconds` | `model`, `mode` (`apply`, `check`), `outcome` | `POST …/changesets`, compiles included |
+| `xcube_token_verifications_total`, `xcube_token_verification_duration_seconds` | `model`, `role`, `outcome` | RS256 tokens on Cube's API: the model's key looked up, the signature checked |
+| `xcube_sql_runs_total`, `xcube_sql_run_duration_seconds` | `model`, `kind` (`sql`, `cubestore`, `export`, `describe`, `procedure`, `linked`), `outcome` | SQL runner runs, connect included |
+
+The Cube event names these read are pinned by `test/unit/metrics.test.ts`,
+which finds each in the installed Cube's code: an upgrade that renames one
+fails there. `test/image/serving.sh` scrapes the port in the image and
+checks each family the checks before it moved.
 
 ## Introspection API
 

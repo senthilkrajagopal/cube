@@ -11,6 +11,10 @@ import { xcubeLogger } from '../logger';
 import { XcubeRuntime } from '../runtime/runtime';
 import { settingsFromEnv } from '../runtime/settings';
 import { XcubeServerContainer } from '../server';
+import {
+  metricsPortOf, registerProcessMetrics, roleOf, startMetricsServer,
+} from '../metrics/registry';
+import { registerRuntimeMetrics } from '../metrics/runtime-metrics';
 
 /**
  * The package extends Cube through protected methods that can change in any
@@ -39,11 +43,27 @@ async function main() {
   // The mounted JDBC drivers, read once before any JVM starts: each jar's name, size and SHA-256.
   logJdbcDrivers(xcubeLogger(true, process.env.CUBEJS_LOG_LEVEL ?? 'info'));
 
+  // Prometheus metrics on a port of their own, off unless XCUBE_METRICS_PORT is set: before the runtime starts,
+  // so a start that takes long (a database to wait for, models to compile) shows in them too.
+  const metricsPort = metricsPortOf();
+  if (metricsPort !== null) {
+    // eslint-disable-next-line global-require,import/no-dynamic-require
+    const own = require('../../../package.json');
+    registerProcessMetrics({
+      version: String(own.version),
+      commit: process.env.XCUBE_REVISION ?? 'unknown',
+      cubeVersion: String(own.peerDependencies['@cubejs-backend/server-core']),
+      role: roleOf(),
+    });
+    await startMetricsServer(metricsPort);
+  }
+
   const settings = settingsFromEnv();
   if (settings) {
     // Before Cube loads cube.js, whose require('xcube').config() needs it.
     const runtime = new XcubeRuntime(settings);
     setGlobalRuntime(runtime);
+    registerRuntimeMetrics(runtime);
     await runtime.start();
   }
 

@@ -1,3 +1,5 @@
+import { counter, histogram, type Outcome } from '../metrics/registry';
+
 /** Lower runs first. */
 export enum Priority {
   /** Compiling a revision to serve it. */
@@ -7,6 +9,8 @@ export enum Priority {
   /** Checking a snapshot that won't be stored. */
   DryRun = 3,
 }
+
+const KINDS: Record<Priority, string> = { [Priority.Activate]: 'activate', [Priority.Import]: 'import', [Priority.DryRun]: 'check' };
 
 export class LaneBusyError extends Error {
   public constructor(public readonly retryAfterMs: number) {
@@ -65,11 +69,32 @@ export class CompileLane {
    * @throws LaneBusyError when an import or dry run can't wait
    */
   public async run<T>(priority: Priority, task: () => Promise<T>, model?: string): Promise<T> {
-    await this.acquire(priority, model);
+    const compiles = counter('xcube_model_compiles_total', 'Compiles run in the compile lane: activations, imports and checks', ['model', 'kind', 'outcome']);
+    const compileSeconds = histogram('xcube_model_compile_duration_seconds', 'How long a compile ran, its wait for the lane not counted', ['model', 'kind', 'outcome']);
+    const labels = { model: model ?? 'none', kind: KINDS[priority] ?? 'other' };
     try {
-      return await task();
+      await this.acquire(priority, model);
+    } catch (e) {
+      // Refused: the lane was full, or its wait ran out.
+      compiles.inc({ ...labels, outcome: 'refused' });
+      throw e;
+    }
+    const started = process.hrtime.bigint();
+    let outcome: Outcome = 'ok';
+    try {
+      const result: any = await task();
+      // A check that compiled and found errors in the snapshot: refused, not failed.
+      if (result && typeof result === 'object' && result.valid === false) {
+        outcome = 'refused';
+      }
+      return result;
+    } catch (e) {
+      outcome = 'error';
+      throw e;
     } finally {
       this.release();
+      compiles.inc({ ...labels, outcome });
+      compileSeconds.observe({ ...labels, outcome }, Number(process.hrtime.bigint() - started) / 1e9);
     }
   }
 

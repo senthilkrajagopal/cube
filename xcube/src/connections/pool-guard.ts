@@ -18,6 +18,8 @@
  * of attempts, not millions.
  */
 
+import { histogram } from '../metrics/registry';
+
 /** The first delay after a failed create, and the longest. */
 export const CREATE_RETRY_MIN_MS = 250;
 
@@ -48,15 +50,53 @@ function factoryOf(driver: any): Factory | null {
   return factory && typeof factory.create === 'function' && typeof generic._dispense === 'function' ? factory : null;
 }
 
+/** generic-pool, under Cube's `Pool` wrapper or held directly. */
+function genericPoolOf(driver: any): any {
+  const pool = driver?.pool;
+  if (pool?.pool?._factory) {
+    return pool.pool;
+  }
+  return pool?._factory ? pool : null;
+}
+
+/**
+ * Times each acquire of a driver's generic-pool (Cube's Oracle, MySQL,
+ * Postgres and Redshift drivers), as `xcube_driver_pool_acquire_seconds`.
+ * SQL Server's pool (tarn, inside mssql), xcube's JDBC pool and the drivers
+ * without a pool aren't timed: only their connections are counted
+ * (`poolStateOf`).
+ */
+function timeAcquires(driver: any, kind: string) {
+  const pool = genericPoolOf(driver);
+  if (!pool || typeof pool.acquire !== 'function') {
+    return;
+  }
+  const acquireSeconds = histogram('xcube_driver_pool_acquire_seconds', 'How long a query waited for a connection from its driver\'s pool (generic-pool drivers only)', ['datasource_kind']);
+  const acquire = pool.acquire.bind(pool);
+  pool.acquire = (...args: unknown[]) => {
+    const started = process.hrtime.bigint();
+    const done = () => acquireSeconds.observe({ datasource_kind: kind }, Number(process.hrtime.bigint() - started) / 1e9);
+    const acquired = acquire(...args);
+    Promise.resolve(acquired).then(done, done);
+    return acquired;
+  };
+}
+
 /**
  * Makes a driver's generic-pool answer a failed create only after a delay
  * (see the module's comment). Any other driver is left as it is. Idempotent.
  */
-export function guardPoolCreate<T>(driver: T, delays = { minMs: CREATE_RETRY_MIN_MS, maxMs: CREATE_RETRY_MAX_MS }): T {
+export function guardPoolCreate<T>(
+  driver: T,
+  delays = { minMs: CREATE_RETRY_MIN_MS, maxMs: CREATE_RETRY_MAX_MS },
+  /** Cube's driver type, for the acquire-time metric's `datasource_kind`. */
+  kind = 'unknown',
+): T {
   const factory = factoryOf(driver);
   if (!factory || factory[GUARDED]) {
     return driver;
   }
+  timeAcquires(driver, kind);
   const create = factory.create.bind(factory);
   let delay = 0;
   factory.create = async () => {
@@ -84,4 +124,22 @@ export function guardPoolCreate<T>(driver: T, delays = { minMs: CREATE_RETRY_MIN
 export function poolFailure(driver: unknown, error: unknown): unknown {
   const last = factoryOf(driver)?.[LAST_ERROR];
   return last !== undefined && /ResourceRequest timed out|TimeoutError/.test(String((error as any)?.message ?? error)) ? last : error;
+}
+
+/** A driver's pool's connections, where xcube can read them: in use, idle, and acquires waiting. */
+export function poolStateOf(driver: any): { active: number; idle: number; pending: number } | null {
+  const generic = genericPoolOf(driver);
+  if (generic && typeof generic.borrowed === 'number') {
+    return { active: generic.borrowed, idle: generic.available, pending: generic.pending };
+  }
+  // SQL Server: mssql's ConnectionPool, over tarn.
+  const tarn = driver?.pool?.pool;
+  if (tarn && typeof tarn.numUsed === 'function') {
+    return { active: tarn.numUsed(), idle: tarn.numFree(), pending: tarn.numPendingAcquires() };
+  }
+  // xcube's own JDBC pool (Teradata, Db2, TDV).
+  if (driver?.pool && typeof driver.pool.stats === 'function') {
+    return driver.pool.stats();
+  }
+  return null;
 }

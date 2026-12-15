@@ -50,6 +50,20 @@ import {
 } from '../sql/linked';
 import type { LinkedAnswer } from '../sql/runs';
 import { adminAuth } from './auth';
+import { modelLabel } from '../metrics/cube-events';
+import { counter, histogram, type Outcome } from '../metrics/registry';
+
+/** Changeset applies and checks (wechart's X7), made once. */
+const changesets = (() => {
+  let made: { count: ReturnType<typeof counter>; seconds: ReturnType<typeof histogram> } | null = null;
+  return () => {
+    made ??= {
+      count: counter('xcube_changesets_total', 'Changesets applied or checked, by outcome', ['model', 'mode', 'outcome']),
+      seconds: histogram('xcube_changeset_duration_seconds', 'How long a changeset took to apply or check, compiles included', ['model', 'mode', 'outcome']),
+    };
+    return made;
+  };
+})();
 
 const file = Joi.object({
   path: Joi.string().required(),
@@ -794,6 +808,19 @@ export function initAdminRoutes(
   app.post(`${base}/changesets`, auth, json, handle('changesets', async (req, res) => {
     const model = modelOf(req);
     const started = Date.now();
+    // Counted once per request, as an apply or a check: `applyChangeset` calls itself to retry.
+    const mode = req.query.dryRun === 'true' ? 'check' : 'apply';
+    let outcome: Outcome = 'error';
+    const counted = () => {
+      // A request refused before an outcome was known (its body, its base revision): refused, not failed.
+      if (outcome === 'error' && res.statusCode >= 400 && res.statusCode < 500) {
+        outcome = 'refused';
+      }
+      const labels = { model: modelLabel(model, runtime.followedModels()), mode, outcome };
+      changesets().count.inc(labels);
+      changesets().seconds.observe(labels, (Date.now() - started) / 1000);
+    };
+    res.once('finish', counted);
     if (req.query.dryRun === 'true') {
       const body = valid<any>(changesetCheckSchema, req.body);
       const result = await runtime.applyChangeset(model, { ...body, baseRevision: body.baseRevision ?? null }, {
@@ -801,9 +828,11 @@ export function initAdminRoutes(
         probes: body.probes,
       });
       if ('status' in result) {
+        outcome = result.status === 'created' || result.status === 'unchanged' ? 'ok' : 'refused';
         answerItems(res, model, result, 'changeset');
         return;
       }
+      outcome = result.valid ? 'ok' : 'refused';
       logger('xcube: checked a changeset', {
         model, upserts: body.upserts.length, deletes: body.deletes.length, valid: result.valid, durationMs: Date.now() - started,
       });
@@ -814,11 +843,12 @@ export function initAdminRoutes(
       throw new AdminError(400, 'bad_request', 'dryRun is true or false');
     }
     const body = valid<any>(changesetSchema, req.body);
-    const outcome = await runtime.applyChangeset(model, body) as ItemsOutcome;
+    const applied = await runtime.applyChangeset(model, body) as ItemsOutcome;
+    outcome = applied.status === 'created' || applied.status === 'unchanged' ? 'ok' : 'refused';
     logger('xcube: applied a changeset', {
-      model, upserts: body.upserts.length, deletes: body.deletes.length, status: outcome.status, durationMs: Date.now() - started,
+      model, upserts: body.upserts.length, deletes: body.deletes.length, status: applied.status, durationMs: Date.now() - started,
     });
-    answerItems(res, model, outcome, 'changeset');
+    answerItems(res, model, applied, 'changeset');
   }));
 
   app.get(`${base}/items`, auth, handle('items', async (req, res) => {

@@ -55,6 +55,7 @@ import { isMetaAnswer, writeJson, writeNdjson } from './json-stream';
 import { metaScopeOf, MetaScopeError, scopedMeta, type MetaScope } from './meta-scope';
 import { relationNames } from './sql/classify';
 import { ROLE_KEY } from './security/verifier';
+import { httpMetrics } from './metrics/http';
 import {
   definitionOf, joinedCubes, keysOf, measuresOver, rowSetDialect, rowSetQuery, RowSetError, selfAggregating, unsupportedMeasure, viewMemberFor,
 } from './rowset';
@@ -415,6 +416,12 @@ export class XcubeApiGateway extends ApiGateway {
   }
 
   public override initApp(app: ExpressApplication) {
+    // First: every route on this port, Cube's and xcube's, is counted (`metrics/http.ts`).
+    // The runtime is read per request: Cube builds the gateway before it is set.
+    app.use(httpMetrics({
+      models: () => this.xcubeRuntime()?.followedModels() ?? [],
+      ofRequest: (req) => this.xcubeRuntime()?.modelOfContext({ securityContext: req.securityContext }),
+    }));
     // Before Cube's routes, so that Cube's error middleware, which it adds
     // last, also answers for these.
     this.initIntrospectionRoutes(app);

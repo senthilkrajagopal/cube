@@ -384,6 +384,11 @@ export class JdbcConnections {
 
   public constructor(protected readonly open: () => Promise<JdbcConnection>, protected readonly max: number) {}
 
+  /** Connections in use, idle, and acquires waiting: for the pool's metrics. */
+  public stats(): { active: number; idle: number; pending: number } {
+    return { active: Math.max(0, this.size - this.idle.length), idle: this.idle.length, pending: this.waiting.length };
+  }
+
   public async acquire(): Promise<JdbcConnection> {
     if (this.closed) {
       throw new JdbcError('The data source\'s driver was released', 'closed');
@@ -500,7 +505,7 @@ const schemaParts = (name: string, catalogs: boolean): [string | null, string] =
 
 /** Cube's driver for a JDBC data source (Teradata, Db2, TDV). */
 export class JdbcDriver extends BaseDriver {
-  protected readonly pool: JdbcConnections;
+  public readonly pool: JdbcConnections;
 
   public constructor(public readonly target: JdbcTarget, protected readonly dialect: JdbcDialect, protected readonly cleanup: () => void = () => undefined) {
     super({ testConnectionTimeout: target.connectTimeoutMs ?? JDBC_CONNECT_MS });

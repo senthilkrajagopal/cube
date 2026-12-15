@@ -9,6 +9,7 @@ import { dialectFactory } from './model/dialects';
 import { XcubeRuntime, type ServingOptions } from './runtime/runtime';
 import { GATE_GROUP } from './security/marker';
 import { xcubeLogger } from './logger';
+import { observeCubeEvents } from './metrics/cube-events';
 
 export interface XcubeConfigOptions {
   /** The security-context claim naming the model a request reads. Default `xcubeModel`. */
@@ -165,7 +166,19 @@ export function createConfig(
   return {
     ...cube,
     // Cube's own, but for xcube's export lines, printed at `info` (`src/logger.ts`); cube.js's, where it gives one.
-    logger: cube.logger ?? xcubeLogger(!(cube.devServer ?? getEnv('devMode')), getEnv('logLevel') ?? 'info'),
+    // Cube's events also feed xcube's metrics (`metrics/cube-events.ts`), then log as before.
+    logger: observeCubeEvents(
+      cube.logger ?? xcubeLogger(!(cube.devServer ?? getEnv('devMode')), getEnv('logLevel') ?? 'info'),
+      () => {
+        // A model without its own `default` reads Cube's environment's.
+        const kinds = runtime.connections.dataSourceKinds();
+        if (!kinds.has('default')) {
+          kinds.set('default', getEnv('dbType', { dataSource: 'default' }) ?? 'unknown');
+        }
+        return kinds;
+      },
+      { models: () => runtime.followedModels(), ofContext: (securityContext) => runtime.modelOfContext({ securityContext }) },
+    ),
     contextToAppId,
     contextToGroups,
     repositoryFactory: (context: any) => {

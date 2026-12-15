@@ -75,6 +75,11 @@ export class SwitchableDriver {
     this.retire(this.current);
   }
 
+  /** The driver serving now: what a pool's metrics read. */
+  public get driver(): any {
+    return this.current.driver;
+  }
+
   public get isRemoved(): boolean {
     return this.removed !== null;
   }

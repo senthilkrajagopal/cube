@@ -170,6 +170,9 @@ LABEL org.opencontainers.image.title="xcube" \
       org.opencontainers.image.description="Cube with the xcube package: models served from xcube's schema, and data source introspection" \
       org.opencontainers.image.licenses="Apache-2.0"
 
+# The commit, also for the process: `xcube_build_info{commit}` (XCUBE_METRICS_PORT).
+ENV XCUBE_REVISION="${REVISION}"
+
 COPY --from=build /package/dist/src /cube/node_modules/xcube/dist/src
 COPY --from=runtime-deps /package/node_modules /cube/node_modules/xcube/node_modules
 COPY package.json NOTICE README.md /cube/node_modules/xcube/

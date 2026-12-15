@@ -6,6 +6,9 @@ import {
   bindParameters, DIALECT_NAMES, UNBOUND_DIALECTS, type SqlBind, type SqlParameter,
 } from './parameters';
 import type { LinkedPart } from './linked';
+import {
+  counter, histogram, timed, type Outcome,
+} from '../metrics/registry';
 import { ProcedureError, redactedCall, type ProcedureCall } from './procedures';
 import {
   DescribeUnsupported, describeWrapped, isTimeout, openSession, queryFailedReason, RowCollector, SqlRunError,
@@ -149,6 +152,37 @@ function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<
   ]).finally(() => clearTimeout(timer));
 }
 
+/** The failures that refuse a run before, or instead of, running it. */
+const REFUSALS = new Set<string>([
+  'not_read_only', 'several_statements', 'invalid_parameters', 'parameters_unsupported', 'cap_unsupported', 'not_select',
+  'unknown_connection', 'unknown_overlay', 'run_in_progress', 'busy', 'driver_unavailable', 'procedure_not_allowed',
+  'unknown_procedure', 'procedure_unsupported', 'invalid_arguments', 'describe_unsupported', 'linked_run_unsupported',
+  'updates_off', 'update_not_allowed', 'outside_model',
+]);
+
+/** A run's outcome, by its failure's code. */
+export function sqlRunOutcome(e: unknown): Outcome {
+  const code = e instanceof SqlRunError ? e.code : null;
+  if (code === 'timeout') {
+    return 'timeout';
+  }
+  if (code === 'cancelled') {
+    return 'cancelled';
+  }
+  return code !== null && REFUSALS.has(code) ? 'refused' : 'error';
+}
+
+/** Counts and times a run (wechart's X7): `xcube_sql_runs_total` and `xcube_sql_run_duration_seconds`, by model, kind and outcome. */
+function metered<T>(model: string, kind: string, run: () => Promise<T>): Promise<T> {
+  return timed(
+    counter('xcube_sql_runs_total', 'SQL runner runs, by model, kind and outcome', ['model', 'kind', 'outcome']),
+    histogram('xcube_sql_run_duration_seconds', 'How long a SQL runner run took, its connect included', ['model', 'kind', 'outcome']),
+    { model, kind },
+    run,
+    sqlRunOutcome,
+  );
+}
+
 /** A run's key here and in the store: its model's, then its id. A run id is one per model, not one per deployment. */
 const runKey = (model: string, runId: string) => `${model}/${runId}`;
 
@@ -238,9 +272,24 @@ export class SqlRuns {
 
   /**
    * Runs a statement read-only, its rows to its caps. `collect` takes the
-   * rows instead, as they come (an export, `export.ts`).
+   * rows instead, as they come (an export, `export.ts`). Counted and timed
+   * by its kind (wechart's X7).
    */
-  public async run(model: string, target: SqlTarget, request: SqlRunRequest, collect?: RowCollector): Promise<SqlAnswer> {
+  public run(model: string, target: SqlTarget, request: SqlRunRequest, collect?: RowCollector): Promise<SqlAnswer> {
+    let kind = 'sql';
+    if (target.dialect === 'cubestore') {
+      kind = 'cubestore';
+    } else if (request.describe) {
+      kind = 'describe';
+    } else if (request.call) {
+      kind = 'procedure';
+    } else if (collect) {
+      kind = 'export';
+    }
+    return metered(model, kind, () => this.runUnmetered(model, target, request, collect));
+  }
+
+  protected async runUnmetered(model: string, target: SqlTarget, request: SqlRunRequest, collect?: RowCollector): Promise<SqlAnswer> {
     const { dialect } = target;
     const caps: SqlCaps = {
       maxRows: request.maxRows, timeoutMs: request.timeoutMs, maxBytes: request.maxBytes, maxBytesBilled: request.maxBytesBilled,
@@ -418,7 +467,11 @@ export class SqlRuns {
    * it runs. Once the commit is sent, a cancel or the clock waits for it: the
    * answer says what the database did. `slow` says the client stopped reading.
    */
-  public async linkedRun(model: string, target: SqlTarget, plan: LinkedRunPlan, rows: RowCollector, slow: () => boolean): Promise<LinkedAnswer> {
+  public linkedRun(model: string, target: SqlTarget, plan: LinkedRunPlan, rows: RowCollector, slow: () => boolean): Promise<LinkedAnswer> {
+    return metered(model, 'linked', () => this.linkedRunUnmetered(model, target, plan, rows, slow));
+  }
+
+  protected async linkedRunUnmetered(model: string, target: SqlTarget, plan: LinkedRunPlan, rows: RowCollector, slow: () => boolean): Promise<LinkedAnswer> {
     const { dialect } = target;
     const caps: SqlCaps = { maxRows: plan.read.maxRows, timeoutMs: plan.timeoutMs, maxBytes: plan.read.maxBytes };
     // The read, checked as an export's statement is, before anything connects.

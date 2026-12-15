@@ -87,6 +87,7 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
-    "hive-driver": "1.0.1"
+    "hive-driver": "1.0.1",
+    "prom-client": "15.1.3"
   }
 }
