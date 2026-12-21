@@ -21,6 +21,9 @@
  * by bytes (`ExportRows.fetchRows`): about `XCUBE_EXPORT_FETCH_BYTES` of
  * NDJSON, at most `XCUBE_EXPORT_FETCH_ROWS` rows. Between batches the run
  * waits while the client is behind (`ready`), rather than buffering.
+ *
+ * Lines are written several at a time (`LineWriter`): a write per row costs a
+ * call of the socket, or of gzip, each.
  */
 import { RowCollector, cellOf, type SqlColumn, type SessionDialect } from './runner';
 
@@ -42,12 +45,26 @@ export const EXPORT_FETCH_BYTES = 16 * 1024 * 1024;
 /** An export's first read, before the size of its rows is known. */
 export const EXPORT_FIRST_FETCH = 1000;
 
+/** About what one write of an export's lines holds: 64 KiB, unless `XCUBE_EXPORT_WRITE_BYTES` says. */
+export const EXPORT_WRITE_BYTES = 64 * 1024;
+
+/** The longest a line waits for others to be written with. */
+export const EXPORT_WRITE_DELAY_MS = 200;
+
 /** How long an export waits for a client that has stopped reading before it ends as `client_too_slow`. */
 export const EXPORT_STALL_MS = 5 * 60 * 1000;
 
 /** How an export reads its rows from the database. */
 export interface ExportFetch {
   rows: number;
+  bytes: number;
+}
+
+/** How an export writes its lines to the client. */
+export interface ExportWrites {
+  /** Several lines a write; `false`: each line on its own. */
+  batch: boolean;
+  /** About how much a write holds before it is sent. */
   bytes: number;
 }
 
@@ -70,6 +87,63 @@ export function exportFetchFromEnv(env: NodeJS.ProcessEnv = process.env): Export
     // Well under what may wait unsent (`EXPORT_MAX_BUFFERED`): a batch is written whole.
     bytes: whole(env, 'XCUBE_EXPORT_FETCH_BYTES', EXPORT_FETCH_BYTES, 64 * 1024, 64 * 1024 * 1024),
   };
+}
+
+/** As `exportFetchFromEnv`: checked as xcube starts. */
+export function exportWritesFromEnv(env: NodeJS.ProcessEnv = process.env): ExportWrites {
+  const batch = (env.XCUBE_EXPORT_WRITE_BATCHING || 'true').toLowerCase();
+  if (batch !== 'true' && batch !== 'false') {
+    throw new Error(`XCUBE_EXPORT_WRITE_BATCHING is true or false, not ${JSON.stringify(env.XCUBE_EXPORT_WRITE_BATCHING)}`);
+  }
+  return {
+    batch: batch === 'true',
+    bytes: whole(env, 'XCUBE_EXPORT_WRITE_BYTES', EXPORT_WRITE_BYTES, 1024, 16 * 1024 * 1024),
+  };
+}
+
+/**
+ * Writes an export's lines, joined into writes of about `writes.bytes`. The
+ * first line goes at once: the client learns that the run began. A later one
+ * waits at most `EXPORT_WRITE_DELAY_MS`, so the rows of a slow statement are
+ * not held back.
+ */
+export class LineWriter {
+  protected pending = '';
+
+  protected begun = false;
+
+  protected timer: NodeJS.Timeout | null = null;
+
+  /** `send` writes text, `false` once more waits unsent than the client may leave. */
+  public constructor(
+    protected readonly send: (text: string) => boolean,
+    protected readonly writes: ExportWrites = exportWritesFromEnv(),
+  ) {}
+
+  /** Takes a line; `false` as `send` says, once it is called. */
+  public write(line: string): boolean {
+    this.pending += `${line}\n`;
+    if (!this.writes.batch || !this.begun || this.pending.length >= this.writes.bytes) {
+      this.begun = true;
+      return this.flush();
+    }
+    this.timer ??= setTimeout(() => this.flush(), EXPORT_WRITE_DELAY_MS);
+    return true;
+  }
+
+  /** Sends what waits, if anything does. */
+  public flush(): boolean {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (!this.pending) {
+      return true;
+    }
+    const text = this.pending;
+    this.pending = '';
+    return this.send(text);
+  }
 }
 
 /** The cap an export's run is given: none that a table reaches. */

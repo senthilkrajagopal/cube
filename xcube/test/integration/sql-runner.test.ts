@@ -442,6 +442,39 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
       expect(all).toHaveLength(300002);
     });
 
+    test('written several lines at a time or one by one, gzipped or not, the answer is the same', async () => {
+      await sql(`CREATE TABLE ${warehouse}.lines AS SELECT n, 'é' || n AS name FROM generate_series(1, 20000) n`);
+      const http1 = http.ServerResponse.prototype;
+      const original = http1.write;
+      let writes = 0;
+      http1.write = function write(this: any, ...args: any[]) {
+        writes += 1;
+        return (original as any).apply(this, args);
+      } as any;
+      try {
+        const answers: { body: string; writes: number }[] = [];
+        for (const env of [{}, { XCUBE_EXPORT_WRITE_BYTES: '4096' }, { XCUBE_EXPORT_WRITE_BATCHING: 'false' }]) {
+          Object.assign(process.env, env);
+          for (const encoding of ['identity', 'gzip']) {
+            writes = 0;
+            const res = await exportOf({ sql: `SELECT n, name FROM ${warehouse}.lines ORDER BY n` }, encoding).expect(200);
+            answers.push({ body: res.body.replace(/"durationMs":\d+/, '"durationMs":0'), writes });
+          }
+        }
+        expect(lines(answers[0].body).at(-1)).toEqual({ end: { rows: 20000, durationMs: 0 } });
+        answers.forEach((a) => expect(a.body === answers[0].body).toBe(true));
+        const [batched, , small, , single] = answers.map((a) => a.writes);
+        expect(batched).toBeLessThan(20);
+        expect(small).toBeGreaterThan(batched);
+        expect(small).toBeLessThan(200);
+        expect(single).toBeGreaterThan(20000);
+      } finally {
+        http1.write = original;
+        delete process.env.XCUBE_EXPORT_WRITE_BYTES;
+        delete process.env.XCUBE_EXPORT_WRITE_BATCHING;
+      }
+    });
+
     test('an export reads a batch sized by bytes per round trip; a SQL run still reads 500', async () => {
       // eslint-disable-next-line global-require, @typescript-eslint/no-var-requires
       const Cursor = require('pg-cursor');

@@ -243,6 +243,8 @@ In both modes:
 | `XCUBE_DUCKDB_VOLUMES` | unset | Comma-separated absolute directories a `volume` connection's file may be in. Unset, none may |
 | `XCUBE_EXPORT_FETCH_ROWS` | `50000` | The most rows an export reads from the database in one round trip (1 to 1,000,000), where its driver reads in batches (PostgreSQL, Redshift, BigQuery, Oracle) |
 | `XCUBE_EXPORT_FETCH_BYTES` | `16777216` | About how much of an export's NDJSON one round trip reads (64 KiB to 64 MiB): a batch is this over the rows' average size so far, at most `XCUBE_EXPORT_FETCH_ROWS`, and the first is 1,000 rows. It is also how much may wait unsent before the export waits for its client |
+| `XCUBE_EXPORT_WRITE_BATCHING` | `true` | Whether an export's lines are written several at a time. `false` writes each row on its own, which costs a call of the socket, or of gzip, per row |
+| `XCUBE_EXPORT_WRITE_BYTES` | `65536` | About how much one write holds (1 KiB to 16 MiB), where `XCUBE_EXPORT_WRITE_BATCHING` is `true` |
 | `XCUBE_JDBC_DRIVERS_DIR` | unset | Where the JDBC vendors' jars are mounted (read-only), one directory per type: `teradata/`, `db2/`, `tdv/`. Read once at start, each jar logged with its size and SHA-256; never fetched. Unset, every JDBC type is unavailable (`driver_unavailable`) |
 | `XCUBE_JDBC_MAX_HEAP_MB` | `512` | The JVM's heap (64 to 65,536 MiB). The JVM starts with the first JDBC connection, never before |
 | `XCUBE_JDBC_TRUST_STORE` | unset | A PEM bundle of CA certificates the JVM trusts beside its own, for every JDBC connection without a CA of its own: TDV's, whose driver reads only the JVM's (held in memory; nothing written) |
@@ -2078,6 +2080,11 @@ columns?, timeoutMs? }` (`src/sql/export.ts`).
   Server, Snowflake, ClickHouse and DuckDB stream, and Trino's server sizes
   its own pages, so there is no batch to size; Dremio's and Athena's APIs page
   at most 500 and 1,000 rows.
+- **Its lines are written several at a time,** about `XCUBE_EXPORT_WRITE_BYTES`
+  (64 KiB) a write, or one by one with `XCUBE_EXPORT_WRITE_BATCHING=false`; the
+  text sent is the same. The `columns` line goes at once, and no row waits
+  more than 200 ms for others. A procedure's rows and a linked run's are
+  written the same way.
 - **A client that falls behind pauses it:** before each batch, while more
   than `XCUBE_EXPORT_FETCH_BYTES` waits unsent, the export waits for the
   client to take it. It ends as `client_too_slow` once over 256 MB waits

@@ -1,4 +1,8 @@
-import { EXPORT_FETCH_BYTES, EXPORT_FETCH_ROWS, ExportRows, exportFetchFromEnv } from '../../src/sql/export';
+import { settingsFromEnv } from '../../src/runtime/settings';
+import {
+  EXPORT_FETCH_BYTES, EXPORT_FETCH_ROWS, EXPORT_WRITE_BYTES, EXPORT_WRITE_DELAY_MS, ExportRows, exportFetchFromEnv,
+  exportWritesFromEnv, LineWriter, type ExportWrites,
+} from '../../src/sql/export';
 import { isTimeout } from '../../src/sql/runner';
 import { xcubeLogger } from '../../src/logger';
 
@@ -32,6 +36,82 @@ describe('an export\'s batches: sized by the bytes of its rows', () => {
     expect(() => exportFetchFromEnv({ XCUBE_EXPORT_FETCH_ROWS: '0' })).toThrow(/XCUBE_EXPORT_FETCH_ROWS/);
     expect(() => exportFetchFromEnv({ XCUBE_EXPORT_FETCH_BYTES: String(512 * 1024 * 1024) })).toThrow(/XCUBE_EXPORT_FETCH_BYTES/);
     expect(() => exportFetchFromEnv({ XCUBE_EXPORT_FETCH_ROWS: '1.5' })).toThrow(/whole number/);
+  });
+});
+
+describe('an export\'s writes: its lines, several at a time', () => {
+  const writerOf = (over: Partial<ExportWrites>, answer = true) => {
+    const sent: string[] = [];
+    return {
+      sent,
+      writer: new LineWriter((text) => {
+        sent.push(text);
+        return answer;
+      }, { batch: true, bytes: 1024 * 1024, ...over }),
+    };
+  };
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  test('the first line at once, then about the bytes asked for a write, the same text in all', () => {
+    const { sent, writer } = writerOf({ bytes: 100 });
+    const lines = Array.from({ length: 25 }, (_, i) => `[${i},"abcdef"]`);
+    lines.forEach((line) => expect(writer.write(line)).toBe(true));
+    writer.flush();
+    expect(sent[0]).toBe(`${lines[0]}\n`);
+    expect(sent.length).toBeLessThan(6);
+    sent.slice(1, -1).forEach((text) => {
+      expect(text.length).toBeGreaterThanOrEqual(100);
+      expect(text.length).toBeLessThan(120);
+    });
+    expect(sent.join('')).toBe(lines.map((line) => `${line}\n`).join(''));
+    // Nothing waits: no empty write, and no timer left to write after the end.
+    writer.flush();
+    jest.advanceTimersByTime(EXPORT_WRITE_DELAY_MS * 2);
+    expect(sent.join('').split('\n')).toHaveLength(26);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test('a line waits for others no longer than the delay', () => {
+    const { sent, writer } = writerOf({});
+    writer.write('columns');
+    writer.write('[1]');
+    jest.advanceTimersByTime(EXPORT_WRITE_DELAY_MS - 1);
+    writer.write('[2]');
+    expect(sent).toEqual(['columns\n']);
+    jest.advanceTimersByTime(1);
+    expect(sent).toEqual(['columns\n', '[1]\n[2]\n']);
+  });
+
+  test('off, each line on its own', () => {
+    const { sent, writer } = writerOf({ batch: false });
+    ['columns', '[1]', '[2]'].forEach((line) => writer.write(line));
+    expect(sent).toEqual(['columns\n', '[1]\n', '[2]\n']);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test('a client too far behind stops the rows at the next write', () => {
+    const { writer } = writerOf({}, false);
+    const rows = new ExportRows((line) => line.startsWith('{') || writer.write(line), { rows: 10, bytes: 65536 });
+    expect(rows.add(['the first, sent at once'])).toBe(false);
+    expect(rows.slow).toBe(true);
+  });
+
+  test('the settings, checked as xcube starts', () => {
+    expect(exportWritesFromEnv({})).toEqual({ batch: true, bytes: EXPORT_WRITE_BYTES });
+    expect(EXPORT_WRITE_BYTES).toBe(65536);
+    expect(exportWritesFromEnv({ XCUBE_EXPORT_WRITE_BATCHING: 'false', XCUBE_EXPORT_WRITE_BYTES: '262144' }))
+      .toEqual({ batch: false, bytes: 262144 });
+    const env = { XCUBE_DATABASE_URL: 'postgres://x' };
+    expect(() => settingsFromEnv({ ...env, XCUBE_EXPORT_WRITE_BATCHING: 'on' })).toThrow(/XCUBE_EXPORT_WRITE_BATCHING is true or false/);
+    expect(() => settingsFromEnv({ ...env, XCUBE_EXPORT_WRITE_BYTES: '100' })).toThrow(/XCUBE_EXPORT_WRITE_BYTES must be a whole number from 1024/);
+    expect(() => settingsFromEnv({ ...env, XCUBE_EXPORT_WRITE_BYTES: String(32 * 1024 * 1024) })).toThrow(/XCUBE_EXPORT_WRITE_BYTES/);
   });
 });
 

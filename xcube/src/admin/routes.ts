@@ -43,7 +43,7 @@ import {
   MAX_ARGUMENTS, MAX_PROCEDURE_NAME, MAX_PROCEDURES, PROCEDURE_ARGUMENT_TYPES,
 } from '../sql/procedures';
 import {
-  EXPORT_MAX_BUFFERED, EXPORT_MAX_TIMEOUT_MS, EXPORT_STALL_MS, EXPORT_TIMEOUT_MS, ExportError, ExportRows, exportFetchFromEnv,
+  EXPORT_MAX_BUFFERED, EXPORT_MAX_TIMEOUT_MS, EXPORT_STALL_MS, EXPORT_TIMEOUT_MS, ExportError, ExportRows, exportFetchFromEnv, LineWriter,
 } from '../sql/export';
 import {
   MAX_EACH_CALLS, MAX_STEPS, MAX_UPDATES, STEP_HASH,
@@ -1106,11 +1106,12 @@ export function initAdminRoutes(
       return true;
     };
     // `false` once more waits unsent than the cap: the client doesn't keep up.
-    const rows = new ExportRows((line) => {
+    const lines = new LineWriter((text) => {
       const to = start();
-      to.write(`${line}\n`);
+      to.write(text);
       return unsent(to) < EXPORT_MAX_BUFFERED;
-    }, fetch, caughtUp);
+    });
+    const rows = new ExportRows((line) => lines.write(line), fetch, caughtUp);
     let finished = false;
     // The client gone: its run stops.
     res.on('close', () => {
@@ -1123,6 +1124,7 @@ export function initAdminRoutes(
     const logged = { model, target: name, runId: body.runId, source };
     const last = (line: object) => {
       finished = true;
+      lines.flush();
       start().end(`${JSON.stringify(line)}\n`);
     };
     logger('xcube: export started', logged);
