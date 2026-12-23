@@ -26,9 +26,9 @@ import type { Refused, StatementKind } from './classify';
 import type { LinkedPart } from './linked';
 import type { SqlBind } from './parameters';
 import {
-  MSSQL_CATALOGUE, MYSQL_CATALOGUE, ORACLE_ARGUMENTS, ORACLE_KIND, PG_CATALOGUE, ProcedureError,
+  mssqlCatalogue, mssqlCatalogueRefused, MYSQL_CATALOGUE, ORACLE_ARGUMENTS, ORACLE_KIND, PG_CATALOGUE, ProcedureError,
   mssqlName, mysqlName, oracleName, pgName, planMssql, planMysql, planOracle, planPostgres, planTdv,
-  type ProcedureCall,
+  type MssqlParameter, type ProcedureCall,
 } from './procedures';
 
 export interface SqlColumn {
@@ -854,6 +854,19 @@ async function mssqlSession(driver: any, writable: boolean): Promise<SqlSession>
     }
     await transaction.request().batch('IF @@TRANCOUNT = 0 BEGIN TRANSACTION');
   };
+  /** A routine's kind and parameters, from its database's catalogue (`mssqlCatalogue`). */
+  const mssqlRoutine = async (call: ProcedureCall, parts: string[]): Promise<MssqlParameter[]> => {
+    const types = mssqlTypes();
+    const { catalog, schema, name } = mssqlName(parts);
+    const lookup = transaction.request();
+    lookup.input('schema', types.NVarChar(128), schema);
+    lookup.input('name', types.NVarChar(128), name);
+    try {
+      return (await lookup.query(mssqlCatalogue(catalog))).recordset ?? [];
+    } catch (e) {
+      throw mssqlCatalogueRefused(call, catalog, e) ?? e;
+    }
+  };
   return {
     run(sql, rows, binds = []) {
       return new Promise<void>((resolve, reject) => {
@@ -917,12 +930,7 @@ async function mssqlSession(driver: any, writable: boolean): Promise<SqlSession>
     },
     async call(this: SqlSession, call: ProcedureCall, parts: string[], rows: RowCollector) {
       const types = mssqlTypes();
-      const { catalog, schema, name } = mssqlName(parts);
-      const lookup = transaction.request();
-      lookup.input('schema', types.NVarChar(128), schema);
-      lookup.input('name', types.NVarChar(128), name);
-      lookup.input('catalog', types.NVarChar(128), catalog);
-      const plan = planMssql(call, parts, (await lookup.query(MSSQL_CATALOGUE)).recordset ?? []);
+      const plan = planMssql(call, parts, await mssqlRoutine(call, parts));
       if (plan.kind === 'sql') {
         await this.run(plan.sql, rows, plan.binds);
         return { ignoredResultSets: 0 };
@@ -988,12 +996,7 @@ async function mssqlSession(driver: any, writable: boolean): Promise<SqlSession>
       },
       async callStep(this: SqlSession, call: ProcedureCall, parts: string[]) {
         const types = mssqlTypes();
-        const { catalog, schema, name } = mssqlName(parts);
-        const lookup = transaction.request();
-        lookup.input('schema', types.NVarChar(128), schema);
-        lookup.input('name', types.NVarChar(128), name);
-        lookup.input('catalog', types.NVarChar(128), catalog);
-        const plan = planMssql(call, parts, (await lookup.query(MSSQL_CATALOGUE)).recordset ?? []);
+        const plan = planMssql(call, parts, await mssqlRoutine(call, parts));
         if (plan.kind === 'sql') {
           await this.step!(plan.sql, plan.binds);
           return;

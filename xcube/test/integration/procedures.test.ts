@@ -288,6 +288,46 @@ describeWithDatabase('procedure runs: a routine the connection allows, its first
     }
   });
 
+  (MSSQL ? test : test.skip)('SQL Server: a procedure in another database on the server, by its three-part name', async () => {
+    const [host, port] = MSSQL!.split(':');
+    const fields = { host, port: Number(port || 1433), database: 'master', encrypt: false, trustServerCertificate: true };
+    const other = `xc_other_${suffix}`;
+    await admin('put', '/connections/mssql3', {
+      baseVersion: null,
+      folderId: 'froot',
+      driver: 'mssql',
+      authMethod: 'sql-login',
+      fields: { ...fields, user: 'sa' },
+      sealed: { password: seal('Xcube-test-Pass1', fields, 'mssql') },
+      procedures: [`${other}.MIS.named_model`, `${other}.MIS.tvf`, `${other}.MIS.missing`, `xc_nowhere_${suffix}.dbo.p`, 'dbo.named_model'],
+    }).expect(200);
+    // eslint-disable-next-line global-require
+    const mssql = require('mssql');
+    const pool = await new mssql.ConnectionPool({
+      server: host, port: Number(port || 1433), user: 'sa', password: 'Xcube-test-Pass1', database: 'master', options: { encrypt: false, trustServerCertificate: true },
+    }).connect();
+    try {
+      await pool.request().batch(`CREATE DATABASE [${other}]`);
+      await pool.request().batch(`USE [${other}]; EXEC('CREATE SCHEMA MIS');
+        EXEC('CREATE PROCEDURE MIS.named_model @model nvarchar(16), @n int = 2 AS BEGIN SET NOCOUNT ON; SELECT @model AS model, @n AS n, DB_NAME() AS db; END');
+        EXEC('CREATE FUNCTION MIS.tvf(@a int) RETURNS TABLE AS RETURN (SELECT @a + 1 AS a, DB_NAME() AS db)');`);
+
+      // Connected to master; the procedure is found in, and runs in, its own database.
+      const lines = await streamed('mssql3', `${other}.MIS.named_model`, [{ name: 'model', type: 'text', value: 'TLST' }]);
+      expect(lines[0]).toEqual({ columns: [{ name: 'model', type: 'nvarchar' }, { name: 'n', type: 'int' }, { name: 'db', type: 'nvarchar' }] });
+      expect(lines.slice(1, -1)).toEqual([['TLST', '2', other]]);
+      expect((await streamed('mssql3', `${other}.MIS.tvf`, [{ name: 'a', type: 'number', value: '1' }])).slice(1, -1)).toEqual([['2', other]]);
+      // Not there: in that database, in a database that doesn't exist, and a two-part name still in master only.
+      expect(JSON.parse((await call('mssql3', `${other}.MIS.missing`).expect(404)).body)).toMatchObject({ code: 'unknown_procedure' });
+      expect(JSON.parse((await call('mssql3', `xc_nowhere_${suffix}.dbo.p`).expect(404)).body)).toMatchObject({ code: 'unknown_procedure' });
+      expect(JSON.parse((await call('mssql3', 'dbo.named_model').expect(404)).body)).toMatchObject({ code: 'unknown_procedure' });
+    } finally {
+      await pool.request().batch(`IF DB_ID(N'${other}') IS NOT NULL BEGIN ALTER DATABASE [${other}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${other}]; END`)
+        .catch(() => undefined);
+      await pool.close();
+    }
+  });
+
   (ORACLE ? test : test.skip)('Oracle: a REF CURSOR OUT, a function returning one, an implicit result, and an OUT dropped', async () => {
     const [host, port] = ORACLE!.split(':');
     const fields = { host, port: Number(port || 1521), database: 'FREEPDB1' };

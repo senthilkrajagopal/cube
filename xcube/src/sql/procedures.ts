@@ -451,14 +451,40 @@ export function planOracle(call: ProcedureCall, parts: string[], kind: string | 
 
 // ---------------------------------------------------------------- SQL Server
 
-/** SQL Server's catalogue of a routine: its kind, and each parameter in order (0: a function's result). */
-export const MSSQL_CATALOGUE = `SELECT RTRIM(o.type) AS object_type, p.name, p.parameter_id, p.is_output, TYPE_NAME(p.system_type_id) AS type_name
-  FROM sys.objects o
-  JOIN sys.schemas s ON s.schema_id = o.schema_id
-  LEFT JOIN sys.parameters p ON p.object_id = o.object_id
+/**
+ * SQL Server's catalogue of a routine: its kind, and each parameter in order
+ * (0: a function's result). In the database a three-part name gives
+ * (`[db].sys.objects`), as SQL Server runs `EXEC db.schema.name` there; in
+ * the database connected to otherwise. A system type's id is the same in
+ * every database, so `TYPE_NAME` reads it from any.
+ */
+export function mssqlCatalogue(catalog: string | null): string {
+  const at = catalog === null ? '' : `${quotePart('mssql', catalog)}.`;
+  return `SELECT RTRIM(o.type) AS object_type, p.name, p.parameter_id, p.is_output, TYPE_NAME(p.system_type_id) AS type_name
+  FROM ${at}sys.objects o
+  JOIN ${at}sys.schemas s ON s.schema_id = o.schema_id
+  LEFT JOIN ${at}sys.parameters p ON p.object_id = o.object_id
  WHERE s.name = @schema AND o.name = @name AND o.type IN ('P', 'PC', 'IF', 'TF', 'FT', 'FN', 'FS')
-   AND (@catalog IS NULL OR @catalog = DB_NAME())
  ORDER BY p.parameter_id`;
+}
+
+/** The connected database's catalogue: a two-part name's. */
+export const MSSQL_CATALOGUE = mssqlCatalogue(null);
+
+/**
+ * A catalogue read in another database that SQL Server refused: one that
+ * isn't there (208 on its `sys` views, which every database has; 911), or
+ * that the login can't open (916, 4060). No routine of the name can be called
+ * there either.
+ */
+export function mssqlCatalogueRefused(call: ProcedureCall, catalog: string | null, error: unknown): ProcedureError | null {
+  const number = (error as { number?: unknown } | null)?.number;
+  if (catalog === null || ![208, 911, 916, 4060].includes(Number(number))) {
+    return null;
+  }
+  const said = String((error as { message?: unknown })?.message ?? error);
+  return new ProcedureError('unknown_procedure', `No procedure or function "${call.procedure}": SQL Server can't read database "${catalog}" for this login (${said})`);
+}
 
 export interface MssqlParameter {
   object_type: string;
@@ -503,7 +529,8 @@ function mssqlText(argument: ProcedureArgument, type: string): string | boolean 
  */
 export function planMssql(call: ProcedureCall, parts: string[], found: MssqlParameter[]): MssqlPlan {
   if (!found.length) {
-    throw new ProcedureError('unknown_procedure', `No procedure or function "${call.procedure}" in this database`);
+    const { catalog } = mssqlName(parts);
+    throw new ProcedureError('unknown_procedure', `No procedure or function "${call.procedure}" in ${catalog === null ? 'this database' : `database "${catalog}"`}`);
   }
   const type = found[0].object_type;
   if (type === 'FN' || type === 'FS') {
@@ -512,7 +539,9 @@ export function planMssql(call: ProcedureCall, parts: string[], found: MssqlPara
   const params = found.filter((p) => p.name && (p.parameter_id ?? 0) > 0);
   const byKey = argumentsByKey(call);
   refuseUnknown(byKey, new Set(params.map((p) => argumentKey(p.name!))), `"${call.procedure}"`);
-  const { schema, name } = mssqlName(parts);
+  // By the name's own parts: a three-part name runs in its database, as `EXEC db.schema.name` does.
+  const { catalog, schema, name } = mssqlName(parts);
+  const target = quotedName('mssql', catalog === null ? [schema, name] : [catalog, schema, name]);
   if (type === 'P' || type === 'PC') {
     const inputs: MssqlExecute['inputs'] = [];
     const outputs: string[] = [];
@@ -533,7 +562,7 @@ export function planMssql(call: ProcedureCall, parts: string[], found: MssqlPara
         inputs.push({ name: p.name!.replace(/^@/, ''), value, bit: given.type === 'boolean' });
       }
     }
-    return { kind: 'execute', procedure: `${quotePart('mssql', schema)}.${quotePart('mssql', name)}`, inputs, outputs };
+    return { kind: 'execute', procedure: target, inputs, outputs };
   }
   const binds: SqlBind[] = [];
   const written = params.map((p) => {
@@ -548,7 +577,7 @@ export function planMssql(call: ProcedureCall, parts: string[], found: MssqlPara
     binds.push(bind);
     return text;
   });
-  return { kind: 'sql', sql: `SELECT * FROM ${quotePart('mssql', schema)}.${quotePart('mssql', name)}(${written.join(', ')})`, binds };
+  return { kind: 'sql', sql: `SELECT * FROM ${target}(${written.join(', ')})`, binds };
 }
 
 // ---------------------------------------------------------------- MySQL

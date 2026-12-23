@@ -1,6 +1,6 @@
 import { queryFailedReason } from '../../src/sql/runner';
 import {
-  allowedParts, checkProcedureList, planMssql, planMysql, planOracle, planPostgres, planTdv, procedureParts, ProcedureError, redactedCall,
+  allowedParts, checkProcedureList, MSSQL_CATALOGUE, mssqlCatalogue, mssqlCatalogueRefused, planMssql, planMysql, planOracle, planPostgres, planTdv, procedureParts, ProcedureError, redactedCall,
   type MssqlParameter, type MysqlParameter, type OracleArgument, type PgRoutine, type ProcedureCall,
 } from '../../src/sql/procedures';
 
@@ -218,6 +218,29 @@ describe('SQL Server: a procedure as an RPC, or a table-valued function', () => 
     expect(plan).toEqual({
       kind: 'sql', sql: 'SELECT * FROM [dbo].[f](DEFAULT, CAST(@p1 AS DECIMAL(38, 1)))', binds: [{ id: 'p1', type: 'number', value: '2.5' }],
     });
+  });
+
+  test('a three-part name: read from its database\'s catalogue, run by all three parts', () => {
+    expect(MSSQL_CATALOGUE).toContain('FROM sys.objects o');
+    expect(MSSQL_CATALOGUE).not.toContain('DB_NAME');
+    const other = mssqlCatalogue('M8PR');
+    expect(other).toContain('FROM [M8PR].sys.objects o');
+    expect(other).toContain('JOIN [M8PR].sys.schemas s');
+    expect(other).toContain('LEFT JOIN [M8PR].sys.parameters p');
+    expect(planMssql(call('M8PR.MIS.TLSTNamedModel', [{ name: 'model', type: 'text', value: 'A' }]), ['M8PR', 'MIS', 'TLSTNamedModel'], [
+      param({ name: '@model' }),
+    ])).toEqual({ kind: 'execute', procedure: '[M8PR].[MIS].[TLSTNamedModel]', inputs: [{ name: 'model', value: 'A', bit: false }], outputs: [] });
+    expect(planMssql(call('db.dbo.f'), ['db', 'dbo', 'f'], [param({ object_type: 'TF', name: '@a', parameter_id: 1 })]))
+      .toEqual({ kind: 'sql', sql: 'SELECT * FROM [db].[dbo].[f](DEFAULT)', binds: [] });
+    expect(refusal(() => planMssql(call('M8PR.MIS.p'), ['M8PR', 'MIS', 'p'], []))).toMatchObject({ code: 'unknown_procedure', message: expect.stringContaining('database "M8PR"') });
+  });
+
+  test('a database SQL Server won\'t open for the login: unknown_procedure; other errors, and a two-part name\'s, as they are', () => {
+    for (const number of [208, 911, 916, 4060]) {
+      expect(mssqlCatalogueRefused(call('X.dbo.p'), 'X', { number, message: 'no' })).toMatchObject({ code: 'unknown_procedure' });
+    }
+    expect(mssqlCatalogueRefused(call('X.dbo.p'), 'X', { number: 1205, message: 'deadlock' })).toBeNull();
+    expect(mssqlCatalogueRefused(call('dbo.p'), null, { number: 916, message: 'no' })).toBeNull();
   });
 
   test('refused: none, a scalar function, a value for an OUTPUT, an unknown argument', () => {
