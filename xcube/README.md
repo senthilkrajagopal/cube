@@ -2043,8 +2043,9 @@ columns?, timeoutMs? }` (`src/sql/export.ts`).
   and Teradata fold an unquoted name to upper case: give the catalog's). A
   name holding a quote, bracket, backslash or control character is refused
   (`400 invalid_export`). `catalog` names a table in a TDV data source's
-  published catalog, `"catalog"."schema"."table"`; on any other database it
-  is refused.
+  published catalog, `"catalog"."schema"."table"`, or on SQL Server a table
+  in another database on the server, `[catalog].[schema].[table]` (with its
+  `schema`); on any other database it is refused.
 - **It is a SQL run** (see SQL runner), with no row or byte cap: the same
   read-only layers, a connection of its own, the database's own statement
   timeout from `timeoutMs` (30 minutes by default, at most 6 hours), and a

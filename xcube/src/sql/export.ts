@@ -186,12 +186,18 @@ export function quoteName(dialect: SessionDialect, name: string): string {
 
 /**
  * The statement an export runs: its columns (all, unless it names them) of
- * one table. On TDV a table may be named in a published catalog as well,
- * `"catalog"."schema"."table"`; no other database takes a catalog here.
+ * one table. A catalog may name the table too, where the database takes one
+ * here: on TDV a published catalog, `"catalog"."schema"."table"`; on SQL
+ * Server another database on the server, `[catalog].[schema].[table]`, as a
+ * Spotfire information link names it (with its schema: `db..table` would
+ * read the login's default schema). No other database takes a catalog.
  */
 export function exportStatement(dialect: SessionDialect, request: { catalog?: string; schema?: string; table: string; columns?: string[] }): string {
-  if (request.catalog !== undefined && dialect !== 'tdv') {
-    throw new ExportError('A catalog names a table on TDV only: name the table by its schema here');
+  if (request.catalog !== undefined && dialect !== 'tdv' && dialect !== 'mssql') {
+    throw new ExportError('A catalog names a table on TDV and SQL Server only: name the table by its schema here');
+  }
+  if (request.catalog !== undefined && dialect === 'mssql' && request.schema === undefined) {
+    throw new ExportError('A catalog names a SQL Server table with its schema: give catalog, schema and table');
   }
   const columns = request.columns?.length ? request.columns.map((c) => quoteName(dialect, c)).join(', ') : '*';
   const table = [request.catalog, request.schema, request.table].filter((n): n is string => n !== undefined && n !== null)

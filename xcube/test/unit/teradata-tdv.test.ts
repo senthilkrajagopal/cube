@@ -293,7 +293,7 @@ describe('their types as Cube resolves them, and their export names (R7)', () =>
     expect(exportStatement('teradata', { schema: 'Sales', table: 'my Table' })).toBe('SELECT * FROM "Sales"."my Table"');
     expect(exportStatement('tdv', { catalog: 'shop', schema: 'sales', table: 'Orders', columns: ['id'] })).toBe('SELECT "id" FROM "shop"."sales"."Orders"');
     expect(exportStatement('tdv', { schema: 'sales', table: 'Orders' })).toBe('SELECT * FROM "sales"."Orders"');
-    expect(() => exportStatement('db2', { catalog: 'c', schema: 's', table: 't' })).toThrow(/TDV only/);
+    expect(() => exportStatement('db2', { catalog: 'c', schema: 's', table: 't' })).toThrow(/TDV and SQL Server only/);
     expect(() => exportStatement('tdv', { catalog: 'a"b', table: 't' })).toThrow(/can't be a name/);
   });
 });

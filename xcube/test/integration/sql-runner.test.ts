@@ -939,6 +939,54 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
     expect(stop.ms).toBeLessThan(5000);
   });
 
+  (MSSQL ? test : test.skip)('SQL Server: an export of a table in another database, by its catalog', async () => {
+    const [host, port] = MSSQL!.split(':');
+    const fields = { host, port: Number(port || 1433), database: 'master', encrypt: false, trustServerCertificate: true };
+    await admin('put', '/connections/mssqlcat', {
+      baseVersion: null,
+      folderId: 'froot',
+      driver: 'mssql',
+      authMethod: 'sql-login',
+      fields: { ...fields, user: 'sa' },
+      sealed: { password: seal('Xcube-test-Pass1', fields, 'mssql') },
+    }).expect(200);
+    const other = `xc_export_${crypto.randomUUID().slice(0, 8)}`;
+    // eslint-disable-next-line global-require
+    const mssql = require('mssql');
+    const pool = await new mssql.ConnectionPool({
+      server: host, port: Number(port || 1433), user: 'sa', password: 'Xcube-test-Pass1', database: 'master', options: { encrypt: false, trustServerCertificate: true },
+    }).connect();
+    const exported = (body: object) => request(server).post(`${base}/connections/mssqlcat/export`)
+      .set('Authorization', `Bearer ${ADMIN_TOKEN}`)
+      .buffer(true)
+      .parse((res, done) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => done(null, Buffer.concat(chunks).toString('utf8')));
+      })
+      .send({ runId: crypto.randomUUID(), ...body });
+    try {
+      await pool.request().batch(`CREATE DATABASE [${other}]`);
+      await pool.request().batch(`USE [${other}]; CREATE TABLE dbo.WaferStatus_Snap (lot nvarchar(8), n int); INSERT INTO dbo.WaferStatus_Snap VALUES (N'L1', 1), (N'L2', 2);`);
+      // Connected to master: the catalog names the table's own database.
+      const res = await exported({ catalog: other, schema: 'dbo', table: 'WaferStatus_Snap' });
+      expect({ status: res.status, body: res.status === 200 ? undefined : res.body }).toEqual({ status: 200, body: undefined });
+      const lines = res.body.trim().split('\n').map((l: string) => JSON.parse(l));
+      expect(lines[0]).toEqual({ columns: [{ name: 'lot', type: 'nvarchar' }, { name: 'n', type: 'int' }] });
+      expect(lines.slice(1, -1)).toEqual([['L1', '1'], ['L2', '2']]);
+      expect(lines.at(-1)).toEqual({ end: expect.objectContaining({ rows: 2 }) });
+      // Without it, the two-part name reads master, as before; and a catalog needs its schema.
+      const without = await exported({ schema: 'dbo', table: 'WaferStatus_Snap' });
+      expect(without.body).toMatch(/Invalid object name 'dbo\.WaferStatus_Snap'/);
+      const bare = await exported({ catalog: other, table: 'WaferStatus_Snap' });
+      expect({ status: bare.status, code: JSON.parse(bare.body).code }).toEqual({ status: 400, code: 'invalid_export' });
+    } finally {
+      await pool.request().batch(`IF DB_ID(N'${other}') IS NOT NULL BEGIN ALTER DATABASE [${other}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${other}]; END`)
+        .catch(() => undefined);
+      await pool.close();
+    }
+  });
+
   (ORACLE ? test : test.skip)('Oracle: a read-only transaction; the caps, the time cap and a cancel', async () => {
     const [host, port] = ORACLE!.split(':');
     const fields = { host, port: Number(port || 1521), database: 'FREEPDB1' };

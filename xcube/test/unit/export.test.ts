@@ -1,10 +1,25 @@
 import { settingsFromEnv } from '../../src/runtime/settings';
 import {
   EXPORT_FETCH_BYTES, EXPORT_FETCH_ROWS, EXPORT_WRITE_BYTES, EXPORT_WRITE_DELAY_MS, ExportRows, exportFetchFromEnv,
-  exportWritesFromEnv, LineWriter, type ExportWrites,
+  exportStatement, exportWritesFromEnv, LineWriter, type ExportWrites,
 } from '../../src/sql/export';
 import { isTimeout } from '../../src/sql/runner';
 import { xcubeLogger } from '../../src/logger';
+
+describe('an export\'s table on SQL Server: in another database by its catalog', () => {
+  test('catalog, schema and table bracketed; without a catalog, the two-part name as before', () => {
+    expect(exportStatement('mssql', { catalog: 'M8PR2', schema: 'dbo', table: 'WaferStatus_Snap' })).toBe('SELECT * FROM [M8PR2].[dbo].[WaferStatus_Snap]');
+    expect(exportStatement('mssql', { catalog: 'M8PR2', schema: 'dbo', table: 'Wafer Status', columns: ['Lot Id', 'n'] }))
+      .toBe('SELECT [Lot Id], [n] FROM [M8PR2].[dbo].[Wafer Status]');
+    expect(exportStatement('mssql', { schema: 'dbo', table: 'WaferStatus_Snap' })).toBe('SELECT * FROM [dbo].[WaferStatus_Snap]');
+  });
+
+  test('refused: a catalog without a schema, a bracket in a catalog, a catalog on PostgreSQL', () => {
+    expect(() => exportStatement('mssql', { catalog: 'M8PR2', table: 't' })).toThrow(/catalog, schema and table/);
+    expect(() => exportStatement('mssql', { catalog: 'a]b', schema: 'dbo', table: 't' })).toThrow(/can't be a name/);
+    expect(() => exportStatement('postgres', { catalog: 'c', schema: 's', table: 't' })).toThrow(/TDV and SQL Server only/);
+  });
+});
 
 describe('an export\'s batches: sized by the bytes of its rows', () => {
   test('1,000 rows first, then about the bytes asked for, at most the rows asked for', () => {
