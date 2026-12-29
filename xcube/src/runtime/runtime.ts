@@ -55,6 +55,9 @@ import { bindParameters } from '../sql/parameters';
 import { ParameterError, redactSql, SqlRefusal, type SqlDialect } from '../sql/classify';
 import { createListenClient, createPool, type Logger } from '../store/db';
 import { PgOpsStore, type RefreshTick } from '../store/ops';
+import {
+  newTicket, openRequest, sealRequest, TicketError, ticketId, type TicketRoute,
+} from '../security/tickets';
 import { migrate } from '../store/migrate';
 import {
   channelOf,
@@ -2441,6 +2444,59 @@ export class XcubeRuntime {
     const securityContext = { ...context.securityContext, [this.servingOptions.overlayClaim ?? 'xcubeOverlay']: overlayId };
     const pin = await this.pinFor({ securityContext });
     return { ...context, securityContext, authInfo: securityContext, ...pin };
+  }
+
+  /**
+   * Mints an export ticket (`security/tickets.ts`): a single-use right to run
+   * one export, or one procedure's rows, of a model's connection, for
+   * `ttlSeconds`. The store holds the ticket's hash, and the export sealed.
+   */
+  public async mintExportTicket(
+    model: string,
+    connection: string,
+    route: TicketRoute,
+    request: { runId: string },
+    ttlSeconds: number,
+  ): Promise<{ ticket: string; expiresAt: Date }> {
+    if (!this.ops) {
+      throw new TicketError('Export tickets need xcube\'s database');
+    }
+    const ticket = newTicket();
+    const expiresAt = await this.ops.mintTicket(
+      { id: ticketId(ticket), model, connection, route, runId: request.runId },
+      sealRequest(ticket, request),
+      ttlSeconds,
+    );
+    return { ticket, expiresAt };
+  }
+
+  /**
+   * Claims an export ticket for one redeem: the export it names, or why it
+   * may not run (`unknown`, `expired`, `claimed`). A claimed ticket is
+   * spent (`spendExportTicket`), or given back (`releaseExportTicket`).
+   */
+  public async claimExportTicket(ticket: string): Promise<
+    { id: Buffer; model: string; connection: string; route: TicketRoute; request: any } | { refused: 'unknown' | 'expired' | 'claimed' }
+  > {
+    if (!this.ops) {
+      throw new TicketError('Export tickets need xcube\'s database');
+    }
+    const claimed = await this.ops.claimTicket(ticketId(ticket));
+    if ('refused' in claimed) {
+      return claimed;
+    }
+    const { id, model, connection, route } = claimed.ticket;
+    return { id, model, connection, route, request: openRequest(ticket, claimed.sealed) };
+  }
+
+  /** Gives a claimed export ticket back: it may be presented again until it expires. */
+  public async releaseExportTicket(id: Buffer): Promise<void> {
+    await this.ops?.releaseTicket(id);
+  }
+
+  /** Spends a claimed export ticket: it runs nothing again, and its export is dropped. */
+  public async spendExportTicket(id: Buffer): Promise<void> {
+    await this.ops?.spendTicket(id);
   }
 
   /** Cancels a model's SQL run, on whichever instance runs it. */

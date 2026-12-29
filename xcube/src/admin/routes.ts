@@ -50,6 +50,9 @@ import {
 } from '../sql/linked';
 import type { LinkedAnswer } from '../sql/runs';
 import { adminAuth } from './auth';
+import {
+  isTicket, TICKET_TTL_RANGE_S, TICKET_TTL_S, ticketRef, type TicketRoute,
+} from '../security/tickets';
 import { modelLabel } from '../metrics/cube-events';
 import { counter, histogram, type Outcome } from '../metrics/registry';
 
@@ -322,6 +325,20 @@ const linkedStepSchema = Joi.object({
 }).xor('sql', 'procedure')
   .without('sql', ['each'])
   .without('procedure', ['parameters']);
+
+/** An export ticket's mint: what it may run (an export's body, or a procedure's), and for how long. */
+const ticketMintSchema = Joi.object({
+  route: Joi.string().valid('export', 'procedure').required(),
+  request: Joi.object().required(),
+  ttlSeconds: Joi.number().integer().min(TICKET_TTL_RANGE_S.min).max(TICKET_TTL_RANGE_S.max)
+    .default(TICKET_TTL_S),
+});
+
+/** What a streamed route names in its log, and whether a failure answers its statement. */
+type DescribeRows = (body: any) => { source: string; statement: boolean };
+
+/** Runs a streamed route's rows into `rows`. */
+type ExecuteRows = (model: string, name: string, body: any, rows: ExportRows) => Promise<SqlAnswer & Partial<Pick<LinkedAnswer, 'steps'>>>;
 
 /** A linked run (`sql/linked.ts`): its steps before and after the read, the read as an export's or a procedure's, its time cap. */
 const linkedRunSchema = Joi.object({
@@ -1047,17 +1064,19 @@ export function initAdminRoutes(
    * before the first line is answered as a SQL run's is; one after, as the
    * last line. `source` names what it streams for the log, never by its SQL
    * or values; `statement` whether a failure answers what ran (redacted).
+   * The body is already checked (by `streamRows`, or a ticket's redeem);
+   * `extra` goes on its log lines.
    */
-  const streamRows = (
-    route: string,
-    schema: Joi.ObjectSchema,
-    describe: (body: any) => { source: string; statement: boolean },
-    execute: (model: string, name: string, body: any, rows: ExportRows) => Promise<SqlAnswer & Partial<Pick<LinkedAnswer, 'steps'>>>,
-  ) => handle(route, async (req, res) => {
-    const model = modelOf(req);
-    const name = connectionNameOf(req);
-    const body = valid<any>(schema, req.body);
-    await requireModel(model);
+  const streamTo = async (
+    req: Request,
+    res: Response,
+    model: string,
+    name: string,
+    body: any,
+    describe: DescribeRows,
+    execute: ExecuteRows,
+    extra: Record<string, unknown> = {},
+  ) => {
     const gzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
     let out: (NodeJS.WritableStream & { writableLength: number }) | null = null;
     const start = () => {
@@ -1121,7 +1140,9 @@ export function initAdminRoutes(
     });
     const started = Date.now();
     const { source, statement: answersStatement } = describe(body);
-    const logged = { model, target: name, runId: body.runId, source };
+    const logged = {
+      model, target: name, runId: body.runId, source, ...extra,
+    };
     const last = (line: object) => {
       finished = true;
       lines.flush();
@@ -1194,28 +1215,111 @@ export function initAdminRoutes(
         }),
       });
     }
+  };
+
+  /** A streamed route: its body checked against `schema`, for a model xcube holds, then streamed (`streamTo`). */
+  const streamRows = (route: string, schema: Joi.ObjectSchema, describe: DescribeRows, execute: ExecuteRows) => handle(route, async (req, res) => {
+    const model = modelOf(req);
+    const name = connectionNameOf(req);
+    const body = valid<any>(schema, req.body);
+    await requireModel(model);
+    await streamTo(req, res, model, name, body, describe, execute);
   });
 
-  // A table of a stored connection, or the rows of a caller's SELECT (`sql`, its parameters bound).
-  app.post(`${base}/connections/:name/export`, auth, json, streamRows(
-    'export',
-    exportSchema,
+  // What an export streams and a ticket may name: a table, or the rows of a caller's SELECT (`sql`, its parameters bound).
+  const exportRows = {
+    schema: exportSchema,
     // A table by its name; a statement never by its SQL or values.
-    (body) => (body.sql === undefined
+    describe: ((body) => (body.sql === undefined
       ? { source: [body.schema, body.table].filter((n) => n !== undefined).join('.'), statement: false }
-      : { source: 'statement', statement: true }),
-    (model, name, body, rows) => (body.sql === undefined
+      : { source: 'statement', statement: true })) as DescribeRows,
+    execute: ((model, name, body, rows) => (body.sql === undefined
       ? runtime.exportTable(model, name, body, rows)
-      : runtime.exportStatement(model, name, body, rows)),
-  ));
+      : runtime.exportStatement(model, name, body, rows))) as ExecuteRows,
+  };
 
   // The first result set of a procedure the connection allows, its arguments bound (`sql/procedures.ts`).
-  app.post(`${base}/connections/:name/procedure`, auth, json, streamRows(
-    'procedure',
-    procedureSchema,
-    (body) => ({ source: `procedure ${body.procedure}`, statement: true }),
-    (model, name, body, rows) => runtime.exportProcedure(model, name, body, rows),
-  ));
+  const procedureRows = {
+    schema: procedureSchema,
+    describe: ((body) => ({ source: `procedure ${body.procedure}`, statement: true })) as DescribeRows,
+    execute: ((model, name, body, rows) => runtime.exportProcedure(model, name, body, rows)) as ExecuteRows,
+  };
+
+  app.post(`${base}/connections/:name/export`, auth, json, streamRows('export', exportRows.schema, exportRows.describe, exportRows.execute));
+
+  app.post(`${base}/connections/:name/procedure`, auth, json, streamRows('procedure', procedureRows.schema, procedureRows.describe, procedureRows.execute));
+
+  /**
+   * Export tickets (`security/tickets.ts`, wechart's AC-8975). A service
+   * token mints one for one export, or one procedure's rows, named whole and
+   * checked as its route checks it; the ticket alone then runs it, once, on
+   * any instance, answered exactly as that route answers. A refused ticket is
+   * `401`: `ticket_required`, `invalid_ticket`, `ticket_expired` or
+   * `ticket_used`. A `503` answer (busy, or a database out of reach) gives
+   * the ticket back, to be presented again after `Retry-After`; any other
+   * answer spends it.
+   */
+  const ticketed: Record<TicketRoute, typeof exportRows> = { export: exportRows, procedure: procedureRows };
+
+  app.post(`${base}/connections/:name/export-tickets`, auth, json, handle('export-ticket', async (req, res) => {
+    const model = modelOf(req);
+    const name = connectionNameOf(req);
+    const mint = valid<any>(ticketMintSchema, req.body);
+    const route = mint.route as TicketRoute;
+    const request = valid<any>(ticketed[route].schema, mint.request);
+    await requireModel(model);
+    const { ticket, expiresAt } = await runtime.mintExportTicket(model, name, route, request, mint.ttlSeconds);
+    const { source } = ticketed[route].describe(request);
+    logger('xcube: export ticket minted', {
+      model, target: name, runId: request.runId, route, source, ticket: ticketRef(ticket), expiresAt: expiresAt.toISOString(),
+    });
+    res.status(201).set('Cache-Control', 'no-store').json({
+      ticket, expiresAt: expiresAt.toISOString(), model, connection: name, route, runId: request.runId,
+    });
+  }));
+
+  app.post(`${basePath}/v1/semantic/export-tickets/redeem`, handle('export-ticket-redeem', async (req, res) => {
+    const refuse = (code: string, error: string) => {
+      res.status(401).set('WWW-Authenticate', 'Bearer realm="xcube-export-ticket"').set('Cache-Control', 'no-store')
+        .json({ error, code });
+    };
+    const match = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || '');
+    if (!match || !isTicket(match[1])) {
+      refuse('ticket_required', 'An export ticket is required, as Authorization: Bearer xct_…');
+      return;
+    }
+    const ticket = ticketRef(match[1]);
+    const claim = await runtime.claimExportTicket(match[1]);
+    if ('refused' in claim) {
+      logger('xcube: export ticket refused', { ticket, reason: claim.refused });
+      if (claim.refused === 'expired') {
+        refuse('ticket_expired', 'The export ticket has expired: mint another');
+      } else if (claim.refused === 'claimed') {
+        refuse('ticket_used', 'The export ticket has been used, or is in use: a ticket runs once');
+      } else {
+        refuse('invalid_ticket', 'Not an export ticket xcube minted');
+      }
+      return;
+    }
+    // Settled once the answer ends or the client goes: a 503 gives the ticket back, anything else spends it.
+    let settled = false;
+    const settle = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      const busy = res.statusCode === 503;
+      (busy ? runtime.releaseExportTicket(claim.id) : runtime.spendExportTicket(claim.id)).catch((e: any) => {
+        logger('xcube: export ticket not settled', { ticket, released: busy, error: String(e?.message ?? e) });
+      });
+    };
+    res.once('finish', settle);
+    res.once('close', settle);
+    const rows = ticketed[claim.route];
+    const body = valid<any>(rows.schema, claim.request);
+    await requireModel(claim.model);
+    await streamTo(req, res, claim.model, claim.connection, body, rows.describe, rows.execute, { ticket, route: claim.route });
+  }));
 
   /**
    * A linked run (`sql/linked.ts`): steps before the read, the read streamed

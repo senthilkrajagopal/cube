@@ -425,6 +425,31 @@ export const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 18,
+    name: 'export tickets',
+    // Additive: older code mints and redeems no tickets.
+    minReader: 14,
+    sql: (s) => `
+      -- Export tickets (wechart's AC-8975): each a single-use right to run one
+      -- export, by its SHA-256 alone, the export it names sealed under a key
+      -- the ticket gives. A redeem claims it; a busy answer gives it back. A
+      -- spent ticket's export is dropped at once, its row once it expires.
+      CREATE TABLE ${s}.export_tickets (
+        id          bytea       PRIMARY KEY,
+        model       text        NOT NULL,
+        connection  text        NOT NULL,
+        route       text        NOT NULL,
+        run_id      text        NOT NULL,
+        request     bytea,
+        created_at  timestamptz NOT NULL DEFAULT now(),
+        expires_at  timestamptz NOT NULL,
+        claimed_at  timestamptz,
+        spent_at    timestamptz
+      );
+      CREATE INDEX export_tickets_expires_idx ON ${s}.export_tickets (expires_at);
+    `,
+  },
 ];
 
 /** The newest schema version this code knows. */

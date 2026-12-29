@@ -595,6 +595,147 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
     });
   });
 
+  describe('export tickets: one export, run once by whoever holds its ticket (AC-8975)', () => {
+    const collect = (req: any) => req.buffer(true).parse((res: any, done: any) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => done(null, Buffer.concat(chunks).toString('utf8')));
+    });
+    const mint = (body: object, at: http.Server = server) => admin('post', '/connections/default/export-tickets', body, at);
+    const redeem = (ticket: string | null, at: http.Server = server, encoding?: string) => {
+      const req = request(at).post('/cubejs-api/v1/semantic/export-tickets/redeem');
+      if (ticket !== null) {
+        req.set('Authorization', `Bearer ${ticket}`);
+      }
+      if (encoding) {
+        req.set('Accept-Encoding', encoding);
+      }
+      return collect(req).send();
+    };
+    const lines = (text: string) => text.trim().split('\n').map((l) => JSON.parse(l));
+    const stored = async (runId: string) => (await sql(`SELECT * FROM ${schema}.export_tickets WHERE run_id = '${runId}'`))[0];
+    const tableTicket = async (runId = crypto.randomUUID(), extra: object = {}) => (await mint({
+      route: 'export', request: { runId, schema: warehouse, table: 'orders', columns: ['id', 'customer'] }, ...extra,
+    }).expect(201)).body;
+
+    test('minted for a table, it streams what the export does, on another instance, once; the store holds it sealed', async () => {
+      const runId = crypto.randomUUID();
+      const minted = await tableTicket(runId);
+      expect(minted).toEqual({
+        ticket: expect.stringMatching(/^xct_[A-Za-z0-9_-]{43}$/), expiresAt: expect.any(String), model, connection: 'default', route: 'export', runId,
+      });
+      const lives = Date.parse(minted.expiresAt) - Date.now();
+      expect(lives).toBeGreaterThan(100 * 1000);
+      expect(lives).toBeLessThanOrEqual(121 * 1000);
+      const row = await stored(runId);
+      expect(row).toMatchObject({ model, connection: 'default', route: 'export', claimed_at: null, spent_at: null });
+      expect(row.request.toString('latin1')).not.toContain(warehouse);
+      expect(row.id.toString('base64url')).not.toBe(minted.ticket.slice(4));
+
+      const res = await redeem(minted.ticket, otherServer, 'gzip');
+      expect({ status: res.status, body: res.status === 200 ? undefined : res.body }).toEqual({ status: 200, body: undefined });
+      expect(res.headers['content-type']).toMatch(/application\/x-ndjson/);
+      expect(res.headers['content-encoding']).toBe('gzip');
+      const all = lines(res.body);
+      expect(all[0].columns.map((c: any) => c.name)).toEqual(['id', 'customer']);
+      expect(all[1]).toEqual([1, 'c1']);
+      expect(all.at(-1)).toEqual({ end: { rows: 50, durationMs: expect.any(Number) } });
+
+      await sleep(300);
+      const spent = await stored(runId);
+      expect(spent.spent_at).not.toBeNull();
+      expect(spent.request).toBeNull();
+      const again = await redeem(minted.ticket).expect(401);
+      expect(JSON.parse(again.body)).toMatchObject({ code: 'ticket_used' });
+      expect(again.headers['www-authenticate']).toMatch(/Bearer/);
+    });
+
+    test('a statement, its parameters bound, answered as its export is; its ticket logged by its ref alone', async () => {
+      const runId = crypto.randomUUID();
+      const minted = (await mint({
+        route: 'export',
+        request: {
+          runId,
+          sql: `SELECT id FROM ${warehouse}.orders WHERE customer IN ({{who}}) ORDER BY id`,
+          parameters: { who: { type: 'text', value: ['c3', 'c5'] } },
+        },
+        ttlSeconds: 30,
+      }).expect(201)).body;
+      expect(Date.parse(minted.expiresAt) - Date.now()).toBeLessThanOrEqual(31 * 1000);
+      const res = await redeem(minted.ticket).expect(200);
+      const expected = await sql(`SELECT id FROM ${warehouse}.orders WHERE customer IN ('c3', 'c5') ORDER BY id`);
+      expect(lines(res.body).slice(1, -1)).toEqual(expected.map((r: any) => [r.id]));
+      const logged = logs.filter((l) => l.params?.runId === runId);
+      expect(logged.map((l) => l.message)).toEqual(['xcube: export ticket minted', 'xcube: export started', 'xcube: export']);
+      expect(logged[1].params).toMatchObject({ ticket: expect.stringMatching(/^[0-9a-f]{12}$/), route: 'export', source: 'statement' });
+      expect(JSON.stringify(logged)).not.toContain(minted.ticket);
+      expect(JSON.stringify(logged)).not.toContain('c5');
+    });
+
+    test('refused: no ticket, another credential, one xcube never minted, an expired one', async () => {
+      expect(JSON.parse((await redeem(null).expect(401)).body)).toMatchObject({ code: 'ticket_required' });
+      expect(JSON.parse((await redeem(ADMIN_TOKEN).expect(401)).body)).toMatchObject({ code: 'ticket_required' });
+      expect(JSON.parse((await redeem(`xct_${crypto.randomBytes(32).toString('base64url')}`).expect(401)).body)).toMatchObject({ code: 'invalid_ticket' });
+      const runId = crypto.randomUUID();
+      const minted = await tableTicket(runId);
+      await sql(`UPDATE ${schema}.export_tickets SET expires_at = now() - interval '1 second' WHERE run_id = '${runId}'`);
+      expect(JSON.parse((await redeem(minted.ticket).expect(401)).body)).toMatchObject({ code: 'ticket_expired' });
+    });
+
+    test('a mint is checked as its export is, under the service credential, for a model xcube holds', async () => {
+      const runId = crypto.randomUUID();
+      expect((await mint({ route: 'export', request: { runId, table: 'orders', sql: 'SELECT 1' } }).expect(400)).body).toMatchObject({ code: 'bad_request' });
+      expect((await mint({ route: 'export', request: { table: 'orders' } }).expect(400)).body).toMatchObject({ code: 'bad_request' });
+      expect((await mint({ route: 'procedure', request: { runId } }).expect(400)).body).toMatchObject({ code: 'bad_request' });
+      expect((await mint({ route: 'linked-run', request: { runId } }).expect(400)).body).toMatchObject({ code: 'bad_request' });
+      await mint({ route: 'export', request: { runId, table: 'orders' }, ttlSeconds: 901 }).expect(400);
+      await mint({ route: 'export', request: { runId, table: 'orders' }, ttlSeconds: 4 }).expect(400);
+      await request(server).post(`${base}/connections/default/export-tickets`).send({ route: 'export', request: { runId, table: 'orders' } }).expect(401);
+      await request(server).post('/cubejs-api/v1/semantic/models/sqlr-nope/connections/default/export-tickets')
+        .set('Authorization', `Bearer ${ADMIN_TOKEN}`).send({ route: 'export', request: { runId, table: 'orders' } }).expect(404);
+    });
+
+    test('an export that fails before its first line answers as the export does, and spends its ticket', async () => {
+      const runId = crypto.randomUUID();
+      const minted = (await mint({ route: 'export', request: { runId, schema: warehouse, table: 'nope' } }).expect(201)).body;
+      expect(JSON.parse((await redeem(minted.ticket).expect(422)).body)).toMatchObject({ code: 'query_failed' });
+      await sleep(300);
+      expect(JSON.parse((await redeem(minted.ticket).expect(401)).body)).toMatchObject({ code: 'ticket_used' });
+    });
+
+    test('a busy instance answers 503 with Retry-After and gives the ticket back; it runs once the instance has room', async () => {
+      const busy = new XcubeRuntime({ ...settingsOf(), maxSqlRuns: 1 }, { logger: () => undefined });
+      await busy.start();
+      const busyApp = express();
+      initAdminRoutes(busyApp, '/cubejs-api', busy, () => undefined);
+      const busyServer = busyApp.listen(0);
+      try {
+        const hold = collect(request(busyServer).post(`${base}/connections/default/export`).set('Authorization', `Bearer ${ADMIN_TOKEN}`))
+          .send({ runId: crypto.randomUUID(), sql: 'SELECT pg_sleep(3) AS z' })
+          .then((r: any) => r);
+        await sleep(1000);
+        const minted = await tableTicket();
+        const refused = await redeem(minted.ticket, busyServer);
+        expect(refused.status).toBe(503);
+        expect(refused.headers['retry-after']).toBe('5');
+        expect(JSON.parse(refused.body)).toMatchObject({ code: 'busy' });
+        expect((await hold).status).toBe(200);
+        await sleep(300);
+        const ran = await redeem(minted.ticket, busyServer).expect(200);
+        expect(lines(ran.body).at(-1).end.rows).toBe(50);
+      } finally {
+        busyServer.close();
+        await busy.stop();
+      }
+    });
+
+    test('two redeems at once: one runs, the other is refused', async () => {
+      const minted = await tableTicket();
+      const both = await Promise.all([redeem(minted.ticket), redeem(minted.ticket, otherServer)]);
+      expect(both.map((r: any) => r.status).sort()).toEqual([200, 401]);
+    });
+  });
+
   describe('exports of a statement: a caller\'s SELECT, its parameters bound, lists among them (X1)', () => {
     const exportOf = (body: object, connection = 'default') => request(server).post(`${base}/connections/${connection}/export`)
       .set('Authorization', `Bearer ${ADMIN_TOKEN}`)

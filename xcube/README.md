@@ -2136,6 +2136,48 @@ columns?, timeoutMs? }` (`src/sql/export.ts`).
   `404 unknown_connection` here, and `400 bad_request` (its body invalid)
   on an image without it; nothing runs either way.
 
+#### `POST …/connections/{name}/export-tickets`, `POST /v1/semantic/export-tickets/redeem`
+
+An export ticket lets another process, such as wechart's engine pod, run one
+export without holding the service key (wechart's AC-8975,
+`src/security/tickets.ts`). The service credential mints the ticket for one
+export, or one procedure's rows. The ticket alone then runs that export once,
+on any instance, and the answer is exactly the export's.
+- **Mint** (the service credential, as on every route of a model):
+  `{ route: "export" | "procedure", request, ttlSeconds? }`. `request` is
+  the body `…/export` or `…/procedure` takes, checked as that route checks
+  it (`400 bad_request`), its `timeoutMs` default included. `ttlSeconds` is
+  5 to 900 (120 by default). The answer is `201 { ticket, expiresAt, model,
+  connection, route, runId }`, `Cache-Control: no-store`. A connection that
+  isn't there is not checked at the mint; it is `404 unknown_connection` at
+  the redeem, as on the export.
+- **Redeem:** `POST {basePath}/v1/semantic/export-tickets/redeem` with
+  `Authorization: Bearer xct_…` and no body (any body is ignored). The
+  answer is the export's own: NDJSON with its `columns` line, rows and last
+  `end` or `error` line, gzipped where `Accept-Encoding: gzip` asks, its
+  failures before the first line answered with the export's statuses. A
+  client that goes away cancels the run, and `POST …/sql/cancel` with the
+  ticket's `runId` stops it.
+- **Once:** the first redeem claims the ticket; any other redeem at the same
+  time, or later, is `401 ticket_used`. A `503` answer (`busy` with
+  `Retry-After`, or xcube's database out of reach) gives the ticket back, to
+  be presented again until it expires. Any other answer spends it,
+  successful or not.
+- **Refused** with `401` and `WWW-Authenticate: Bearer`: `ticket_required`
+  (no `Bearer xct_…`; a service or admin token is not a ticket),
+  `invalid_ticket` (one xcube never minted), `ticket_expired` (mint
+  another), `ticket_used`.
+- **Stored** in `export_tickets` (migration 18) by the ticket's SHA-256
+  alone. The export it names is sealed (AES-256-GCM) under a key derived
+  from the ticket, so the store's rows can't redeem a ticket or show what it
+  runs. A spent ticket's export is dropped at once, and its row an hour after
+  it expires.
+- **Logged** as `xcube: export ticket minted` (with model, connection,
+  `runId`, route, source and expiry), and on the export's own `xcube: export
+  started` and `xcube: export` lines, by `ticket`: the first 12 hex digits
+  of its SHA-256, never the ticket itself. A refusal is `xcube: export ticket
+  refused` with its reason.
+
 #### `POST …/connections/{name}/describe`
 
 A statement's result columns and their types, without its rows:

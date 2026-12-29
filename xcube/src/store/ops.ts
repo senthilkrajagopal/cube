@@ -45,6 +45,15 @@ export interface RefreshWorkerStatus {
   }[];
 }
 
+/** An export ticket as the store holds it: by its id (the ticket's SHA-256), and what it may run. */
+export interface StoredTicket {
+  id: Buffer;
+  model: string;
+  connection: string;
+  route: 'export' | 'procedure';
+  runId: string;
+}
+
 /** How long a jobs request's tokens name its builds: Cube keeps a job for a day. */
 const JOB_DAYS = 2;
 
@@ -236,6 +245,56 @@ export class PgOpsStore {
       [model, runId],
     );
     return row ? { stopped: row.stopped_at !== null, endsBy: row.ends_by ? new Date(row.ends_by) : null } : null;
+  }
+
+  /** Notes a new export ticket, and drops tickets that expired over an hour ago. */
+  public async mintTicket(ticket: StoredTicket, sealed: Buffer, ttlSeconds: number): Promise<Date> {
+    await this.pool.query(`DELETE FROM ${this.s}.export_tickets WHERE expires_at < now() - interval '1 hour'`);
+    const { rows: [row] } = await this.pool.query(
+      `INSERT INTO ${this.s}.export_tickets (id, model, connection, route, run_id, request, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))
+       RETURNING expires_at`,
+      [ticket.id, ticket.model, ticket.connection, ticket.route, ticket.runId, sealed, ttlSeconds],
+    );
+    return new Date(row.expires_at);
+  }
+
+  /**
+   * Claims an export ticket for one redeem: its export, sealed, while it is
+   * unexpired and unclaimed; otherwise why not (`unknown`, `expired`,
+   * `claimed`: in use or spent). One claim wins of any that race.
+   */
+  public async claimTicket(id: Buffer): Promise<{ ticket: StoredTicket; sealed: Buffer } | { refused: 'unknown' | 'expired' | 'claimed' }> {
+    const { rows: [row] } = await this.pool.query(
+      `UPDATE ${this.s}.export_tickets SET claimed_at = now()
+       WHERE id = $1 AND claimed_at IS NULL AND expires_at > now() AND request IS NOT NULL
+       RETURNING model, connection, route, run_id, request`,
+      [id],
+    );
+    if (row) {
+      return {
+        ticket: { id, model: row.model, connection: row.connection, route: row.route, runId: row.run_id },
+        sealed: row.request,
+      };
+    }
+    const { rows: [seen] } = await this.pool.query(
+      `SELECT expires_at > now() AS live, claimed_at IS NOT NULL OR request IS NULL AS claimed FROM ${this.s}.export_tickets WHERE id = $1`,
+      [id],
+    );
+    if (!seen) {
+      return { refused: 'unknown' };
+    }
+    return { refused: seen.claimed ? 'claimed' : 'expired' };
+  }
+
+  /** Gives a claimed ticket back, so it may be presented again (a busy answer, before any row). */
+  public async releaseTicket(id: Buffer): Promise<void> {
+    await this.pool.query(`UPDATE ${this.s}.export_tickets SET claimed_at = NULL WHERE id = $1 AND spent_at IS NULL`, [id]);
+  }
+
+  /** Spends a claimed ticket for good: its export is dropped. */
+  public async spendTicket(id: Buffer): Promise<void> {
+    await this.pool.query(`UPDATE ${this.s}.export_tickets SET spent_at = now(), request = NULL WHERE id = $1`, [id]);
   }
 
   /** Tells the instance running a SQL run to cancel it. */
