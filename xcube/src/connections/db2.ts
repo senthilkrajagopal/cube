@@ -11,8 +11,11 @@
  *   setting that skips checking the chain: `sslRejectUnauthorized: false`
  *   turns off the host name's check only.
  * - Without TLS: the user and password encrypted (`securityMechanism=9`,
- *   AES), never sent in clear. A server that refuses encrypted credentials
- *   fails the connection test with the driver's words.
+ *   AES) by default. A server whose authentication is SERVER takes only
+ *   clear text without TLS: `securityMechanism: clearText` sends them so
+ *   (`3`). IBM's driver uses the mechanism it is given and never falls back,
+ *   so a server that refuses it fails the connection test with
+ *   `ERRORCODE=-4214`. With TLS the field is ignored: the driver's default.
  * - `readOnly`, but on a linked run's connection (`writable`, `sql/linked.ts`);
  *   the server's own messages, and the login timeout.
  */
@@ -34,6 +37,8 @@ export interface Db2Config {
   maxPoolSize?: number;
   /** A linked run's own connection: not read-only (`sql/linked.ts`). */
   writable?: boolean;
+  /** Without TLS, how the user and password are sent: `encrypted` (9, the default), or `clearText` (3). Ignored with TLS. */
+  securityMechanism?: 'encrypted' | 'clearText';
 }
 
 /**
@@ -59,6 +64,9 @@ export function db2Target(config: Db2Config, caFile: string | null): Pick<JdbcTa
     if (caFile) {
       properties.sslCertLocation = caFile;
     }
+  } else if (config.securityMechanism === 'clearText') {
+    // CLEAR_TEXT_PASSWORD_SECURITY: what a server whose authentication is SERVER takes without TLS.
+    properties.securityMechanism = '3';
   } else {
     // ENCRYPTED_USER_AND_PASSWORD_SECURITY, with AES (encryptionAlgorithm 2), which a JVM not IBM's needs.
     properties.securityMechanism = '9';

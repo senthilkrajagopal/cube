@@ -146,10 +146,10 @@ describe('Db2\'s connection (R3)', () => {
 
   test('its fields, method and target', () => {
     expect(spec.cubeType).toBe('db2');
-    expect(spec.connection.map((f) => f.key)).toEqual(['host', 'port', 'database', 'currentSchema', 'ssl', 'sslRejectUnauthorized', 'sslCa']);
+    expect(spec.connection.map((f) => f.key)).toEqual(['host', 'port', 'database', 'currentSchema', 'ssl', 'sslRejectUnauthorized', 'sslCa', 'securityMechanism']);
     expect(Object.keys(spec.auth)).toEqual(['password']);
     expect(spec.auth.password.filter((f) => f.secret).map((f) => f.key)).toEqual(['password']);
-    expect(spec.target).toEqual(['host', 'port', 'ssl', 'sslRejectUnauthorized', 'sslCa']);
+    expect(spec.target).toEqual(['host', 'port', 'ssl', 'sslRejectUnauthorized', 'sslCa', 'securityMechanism']);
   });
 
   test('its config: port 50000, TLS checked by default, every key given', () => {
@@ -161,8 +161,21 @@ describe('Db2\'s connection (R3)', () => {
       user: 'ana',
       password: 'p',
       ssl: { rejectUnauthorized: true, ca: undefined },
+      securityMechanism: 'encrypted',
       readOnly: true,
     });
+  });
+
+  test('securityMechanism: encrypted by default, clearText where given; any other value refused', () => {
+    const fields = { host: 'db2.example', database: 'SAMPLE', user: 'ana', ssl: false };
+    for (const given of [undefined, null, '', 'encrypted']) {
+      expect((spec.config({ ...fields, securityMechanism: given } as any, 'password', { password: 'p' }) as any).securityMechanism).toBe('encrypted');
+    }
+    expect((spec.config({ ...fields, securityMechanism: 'clearText' }, 'password', { password: 'p' }) as any).securityMechanism).toBe('clearText');
+    for (const given of ['3', '9', 'cleartext', 'CLEAR_TEXT', 'none']) {
+      expect(() => spec.config({ ...fields, securityMechanism: given }, 'password', { password: 'p' }))
+        .toThrow('securityMechanism must be one of encrypted, clearText');
+    }
   });
 
   test('the URL names the server and database alone; every setting, the password among them, is a property (R3 test 2)', () => {
@@ -204,6 +217,19 @@ describe('Db2\'s connection (R3)', () => {
       },
     });
     expect(db2Target({ ...base, host: '::1', ssl: false }, null).url).toBe('jdbc:db2://[::1]:50001/SALES');
+    // Encrypted, named or not, is today's.
+    expect(db2Target({ ...base, ssl: false, securityMechanism: 'encrypted' }, null).properties)
+      .toEqual(db2Target({ ...base, ssl: false }, null).properties);
+    // Clear text, for a server whose authentication is SERVER: mechanism 3, no encryption algorithm.
+    const clear = db2Target({ ...base, ssl: false, securityMechanism: 'clearText' }, null).properties;
+    expect(clear.securityMechanism).toBe('3');
+    expect(clear.encryptionAlgorithm).toBeUndefined();
+    // With TLS the field adds nothing.
+    for (const securityMechanism of ['clearText', 'encrypted'] as const) {
+      const over = db2Target({ ...base, ssl: { rejectUnauthorized: true }, securityMechanism }, null).properties;
+      expect(over.securityMechanism).toBeUndefined();
+      expect(over.encryptionAlgorithm).toBeUndefined();
+    }
   });
 
   test('a database, schema or host that could add an option is refused before anything connects (R3 test 3)', () => {

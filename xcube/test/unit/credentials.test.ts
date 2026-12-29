@@ -198,7 +198,7 @@ describe('the engine token\'s vector, scheme v1', () => {
 const VECTOR_TARGETS: Record<string, string[]> = {
   hive: ['host', 'port', 'ssl', 'sslRejectUnauthorized', 'sslCa'],
   impala: ['host', 'port', 'ssl', 'sslRejectUnauthorized', 'sslCa'],
-  db2: ['host', 'port', 'ssl', 'sslRejectUnauthorized', 'sslCa'],
+  db2: ['host', 'port', 'ssl', 'sslRejectUnauthorized', 'sslCa', 'securityMechanism'],
   teradata: ['host', 'port', 'logmech', 'ssl', 'sslRejectUnauthorized', 'sslCa'],
   tdv: ['host', 'port', 'domain', 'ssl', 'sslRejectUnauthorized'],
 };

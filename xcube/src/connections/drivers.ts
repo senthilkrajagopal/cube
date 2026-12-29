@@ -218,7 +218,16 @@ const optionUnsafe = (fields: Fields, keys: string[]) => keys
 
 const hiveCheck = (f: Fields) => [...hostProblems(f), ...optionUnsafe(f, ['database'])];
 
-const db2Check = (f: Fields) => [...hostProblems(f), ...optionUnsafe(f, ['database', 'currentSchema'])];
+/** How a Db2 connection without TLS sends its user and password (`db2.ts`); none, or empty, is `encrypted`. */
+const DB2_SECURITY_MECHANISMS = ['encrypted', 'clearText'];
+
+const db2Check = (f: Fields) => [
+  ...hostProblems(f),
+  ...optionUnsafe(f, ['database', 'currentSchema']),
+  ...(f.securityMechanism === undefined || f.securityMechanism === null || f.securityMechanism === ''
+    || DB2_SECURITY_MECHANISMS.includes(f.securityMechanism as string)
+    ? [] : [`securityMechanism must be one of ${DB2_SECURITY_MECHANISMS.join(', ')}`]),
+];
 
 function teradataCheck(f: Fields): string[] {
   const problems = [...hostProblems(f), ...optionUnsafe(f, ['database'])];
@@ -705,7 +714,8 @@ export const DRIVERS: Record<DriverType, DriverSpec> = {
   },
   /**
    * IBM Db2, over IBM's JDBC driver (its jar mounted: `jvm.ts`), with or
-   * without TLS; a user and password, encrypted where TLS is off. xcube's
+   * without TLS; a user and password, encrypted where TLS is off unless
+   * `securityMechanism` is `clearText`. xcube's
    * driver (`jdbc.ts`, `db2.ts`), its own dialect (`db2-dialect.ts`).
    */
   db2: {
@@ -713,9 +723,12 @@ export const DRIVERS: Record<DriverType, DriverSpec> = {
     connection: [
       text('host', { required: true }), text('port', { kind: 'number' }), text('database', { required: true }), text('currentSchema'),
       ...tlsFields,
+      // How the user and password go without TLS: encrypted (9), or in clear text (3) for a server whose authentication is SERVER.
+      text('securityMechanism'),
     ],
     auth: { password: [text('user', { required: true }), secret('password')] },
-    target: ['host', 'port', ...TLS_TARGET],
+    // The password is sealed to how it is sent: turning clear text on needs it entered again.
+    target: ['host', 'port', ...TLS_TARGET, 'securityMechanism'],
     check: db2Check,
     config(f, auth, s) {
       checked(this, f, auth);
@@ -728,6 +741,7 @@ export const DRIVERS: Record<DriverType, DriverSpec> = {
         user: str(f.user),
         password: s.password,
         ssl: ssl ? { rejectUnauthorized: ssl.rejectUnauthorized, ca: ssl.ca } : false,
+        securityMechanism: str(f.securityMechanism) ?? 'encrypted',
         readOnly: true,
       };
     },

@@ -9,8 +9,8 @@ import { DRIVERS, type DriverType, type Fields } from './drivers';
 /** Secrets that say who connects, as a service-account key or a token does; a password for a named user doesn't. */
 const PRINCIPAL_SECRETS = new Set(['credentials', 'oauthToken', 'token']);
 
-/** Fields that say how the server is checked, not what it is. */
-const TRANSPORT_FIELDS = new Set(['ssl', 'sslRejectUnauthorized', 'sslCa', 'sslCert', 'encrypt', 'trustServerCertificate']);
+/** Fields that say how the server is checked, or how credentials travel to it, not what it is. */
+const TRANSPORT_FIELDS = new Set(['ssl', 'sslRejectUnauthorized', 'sslCa', 'sslCert', 'encrypt', 'trustServerCertificate', 'securityMechanism']);
 
 const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567';
 

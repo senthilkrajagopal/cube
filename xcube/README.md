@@ -823,8 +823,16 @@ its jar mounted under `db2/`; z/OS with the customer's licence jar).
   (`sslClientHostnameValidation=BASIC`). IBM's driver has no setting that
   skips checking the chain: `sslRejectUnauthorized: false` turns off the
   host name's check only. **Without TLS** the user and password are
-  encrypted (`securityMechanism=9`, AES), never sent in clear; a server that
-  refuses that fails the connection test with the driver's words.
+  encrypted by default (`securityMechanism=9`, AES). A server whose
+  authentication type is SERVER accepts only clear text without TLS:
+  `securityMechanism: "clearText"` sends the user and password as clear
+  text (`securityMechanism=3`), so use it only on a network you trust.
+  IBM's driver uses the mechanism it is given and never falls back, so a
+  server that refuses it fails the connection test with `ERRORCODE=-4214`.
+  The field is `encrypted` or `clearText` (empty means `encrypted`;
+  anything else is refused). It is ignored with TLS. The password is sealed
+  to it, so changing it means entering the password again. It is not part of
+  the connection's identity.
 - **Cube's SQL.** Values are written in as literals (a string's quote
   doubled; Db2's strings have no other escape), found by Db2's lexer. The
   dialect (`src/model/db2-dialect.ts`, Db2 LUW 11.1 and later) is xcube's own
