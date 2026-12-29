@@ -274,20 +274,43 @@ export interface CubeStoreScope {
 /** Cube Store's catalog: what names every model's tables. */
 const CUBESTORE_CATALOG = /^(information_schema|system)\./i;
 
+/** The built-in Iceberg catalog of Cube Store, whose tables a plan names `cubestore.<schema>.<table>`. */
+const CUBESTORE_BUILT_IN = /^cubestore\.(?=[^.]+\.[^.]+$)/i;
+
+/** A plan step that reads a table: `Scan …` or, as Cube Store 1.8.49 writes a plan that reads an Iceberg table, `TableScan: …`. */
+const SCAN_STEP = /^\s*(?:Scan\s+([^,\s]+)|TableScan:\s+(\S+))/;
+
+/** Any other step whose name says it reads: one this can't tell the table of. */
+const OTHER_SCAN_STEP = /^\s*[A-Za-z]*Scan\b/;
+
 /**
  * Why a Cube Store plan reads beyond its model, if it does: each table it
  * scans must be in the model's own rollup schema, or, where the scope allows
  * it, in Cube Store's catalog. A plan names each table it scans as
- * `Scan <schema>.<table>`, in joins, unions and subqueries alike; a name it
- * writes any other way (quoted) is beyond.
+ * `Scan <schema>.<table>`, in joins, unions and subqueries alike. One that reads an
+ * Iceberg table (Cube Store 1.8.49) is written another way, its Cube Store tables
+ * too: `TableScan: <name>`, an external table as `cubestore.<schema>.<table>`, also
+ * through a view. A name written any other way (quoted, another catalog's), and
+ * a step that reads but names no table this can read, are beyond.
  */
 export function cubeStoreScanRefusal(plan: string, scope: CubeStoreScope): string | null {
-  const names = [...plan.matchAll(/^\s*Scan\s+([^,\s]+)/gm)].map((match) => match[1]);
-  const beyond = names.find((name) => !name.startsWith(`${scope.schema}.`) && !(scope.catalog && CUBESTORE_CATALOG.test(name)));
+  const names: string[] = [];
+  for (const line of plan.split('\n')) {
+    const scan = SCAN_STEP.exec(line);
+    if (scan) {
+      names.push(scan[1] ?? scan[2]);
+    } else if (OTHER_SCAN_STEP.test(line)) {
+      return `Cube Store's plan reads in a step this can't tell the table of (${line.trim().split(/[\s:,]/)[0]}): a model's Cube Store runs read only its own rollups, in ${scope.schema}`;
+    }
+  }
+  const beyond = names.find((name) => {
+    const local = name.replace(CUBESTORE_BUILT_IN, '');
+    return !local.startsWith(`${scope.schema}.`) && !(scope.catalog && CUBESTORE_CATALOG.test(local));
+  });
   if (beyond === undefined) {
     return null;
   }
-  return CUBESTORE_CATALOG.test(beyond)
+  return CUBESTORE_CATALOG.test(beyond.replace(CUBESTORE_BUILT_IN, ''))
     ? `${beyond} names every model's tables, and this deployment reads only a model's own (XCUBE_CUBESTORE_CATALOG=own): list them with GET …/cubestore/tables`
     : `${beyond} isn't this model's: a model's Cube Store runs read only its own rollups, in ${scope.schema}`;
 }
@@ -1763,7 +1786,9 @@ async function jdbcSession(driver: JdbcDriver, caps: SqlCaps, dialect: 'db2' | '
 export function joinsOnRouter(plan: string): boolean {
   const lines = plan.split('\n').filter((l) => l.trim()).map((l) => ({ depth: l.length - l.trimStart().length, text: l.trim() }));
   return lines.some((line, i) => {
-    if (!/^(Cross)?Join\b/.test(line.text)) {
+    // `Join on:` and `CrossJoin`; as a plan that reads an Iceberg table writes them, `Inner Join:`,
+    // `LeftSemi Join:`, `Cross Join:`.
+    if (!/^(Cross)?Join\b/.test(line.text) && !/^[A-Za-z]+ Join\b/.test(line.text)) {
       return false;
     }
     // Its ancestors: each line before it less indented than the last one found.

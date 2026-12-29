@@ -16,7 +16,7 @@ import {
   counter, gauge, histogram, LONG_BUCKETS, type Outcome,
 } from './registry';
 
-/** Cube's event names this reads, as Cube 1.8.40 logs them. */
+/** Cube's event names this reads, as Cube 1.8.49 logs them. */
 export const CUBE_EVENTS = {
   addedToQueue: 'Added to queue',
   performing: 'Performing query',

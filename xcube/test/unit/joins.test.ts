@@ -133,5 +133,6 @@ describe('keyless joins', () => {
       expect([measure, opted.error]).toEqual([measure, undefined]);
     }
     expect(refused).toEqual(['count: count', 'total: sum', 'mean: avg', 'ratio: number', 'rows: max on count(*)']);
-  });
+    // Two compiles per measure type: about 6 s on Cube 1.8.49, past Jest's 5 s default.
+  }, 30000);
 });

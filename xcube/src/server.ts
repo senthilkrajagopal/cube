@@ -175,7 +175,7 @@ export class XcubeServerCore extends CubejsServerCore implements ServingCore {
    * A model's connection gets xcube's stable driver, built from the
    * connection's own config and secrets; any other data source, Cube's.
    */
-  public override async resolveDriver(context: any, options?: any): Promise<any> {
+  public override async resolveDriver(context: any, options?: any, cubeStoreDriver?: () => Promise<any>): Promise<any> {
     const runtime = this.xcube;
     const model = runtime?.serving ? runtime.modelOfContext(context) : undefined;
     if (runtime && model) {
@@ -203,7 +203,7 @@ export class XcubeServerCore extends CubejsServerCore implements ServingCore {
         throw new Error(`Data source "${dataSource}" of model "${model}" has no connection`);
       }
     }
-    return super.resolveDriver(context, options);
+    return super.resolveDriver(context, options, cubeStoreDriver);
   }
 
   /**

@@ -7,7 +7,7 @@ import { adminAuth } from '../../src/admin/auth';
 import { CompileLane, Priority } from '../../src/runtime/lane';
 import { DEFAULT_TOKENS, settingsFromEnv } from '../../src/runtime/settings';
 import { TokenVerifier } from '../../src/security/verifier';
-import { cubeStoreScanRefusal, RowCollector } from '../../src/sql/runner';
+import { cubeStoreScanRefusal, joinsOnRouter, RowCollector } from '../../src/sql/runner';
 import { SqlRuns, type SqlTarget } from '../../src/sql/runs';
 
 const pair = () => crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -20,7 +20,7 @@ const sign = (key: crypto.KeyObject, kid: string, payload: Record<string, unknow
 );
 
 describe('a model\'s Cube Store runs: what their plan may read', () => {
-  // Plans as Cube Store 1.8.21 and 1.8.40 answer EXPLAIN.
+  // Plans as Cube Store 1.8.21, 1.8.40 and 1.8.49 answer EXPLAIN.
   const own = { schema: 'prod_pre_aggregations_a_0123456789ab', catalog: true };
   const scan = (name: string) => `Scan ${name}, source: CubeTable(index: default:1:[1]), fields: *`;
 
@@ -44,6 +44,42 @@ describe('a model\'s Cube Store runs: what their plan may read', () => {
     expect(cubeStoreScanRefusal(system, own)).toBeNull();
     expect(cubeStoreScanRefusal(catalog, { ...own, catalog: false })).toMatch(/XCUBE_CUBESTORE_CATALOG=own/);
     expect(cubeStoreScanRefusal(system, { ...own, catalog: false })).toMatch(/GET …\/cubestore\/tables/);
+  });
+
+  // As Cube Store 1.8.49 answers EXPLAIN for a query that reads an Iceberg table: every table,
+  // its own Cube Store tables too, as `TableScan: <name>`; an external table under `cubestore.`.
+  const tableScan = (name: string) => `TableScan: ${name} projection=[a]`;
+  const other = 'prod_pre_aggregations_b_ba9876543210';
+
+  test('a plan that reads an Iceberg table: its own tables pass, external ones and through a view too', () => {
+    expect(cubeStoreScanRefusal(tableScan(`cubestore.${own.schema}.ext`), own)).toBeNull();
+    expect(cubeStoreScanRefusal(tableScan(`cubestore.${own.schema}.ext$snapshots`), own)).toBeNull();
+    expect(cubeStoreScanRefusal(`Union\n  ${tableScan(`${own.schema}.t`)}\n  ${tableScan(`cubestore.${own.schema}.ext`)}`, own)).toBeNull();
+    expect(cubeStoreScanRefusal(`SubqueryAlias: cubestore.${own.schema}.v\n  Projection: a\n    ${tableScan(`cubestore.${own.schema}.ext`)}`, own)).toBeNull();
+  });
+
+  test('a plan that reads an Iceberg table: another model\'s tables, another catalog\'s, and a step it can\'t read are refused', () => {
+    // Another model's rollup, in a union with an Iceberg table that makes the plan read so.
+    const union = `Union\n  ${tableScan(`cubestore.${own.schema}.ext`)}\n  ${tableScan(`${other}.t`)}`;
+    expect(cubeStoreScanRefusal(union, own)).toMatch(new RegExp(`${other}\\.t isn't this model's`));
+    expect(cubeStoreScanRefusal(tableScan(`cubestore.${other}.orders`), own)).toMatch(/isn't this model's/);
+    expect(cubeStoreScanRefusal(tableScan(`cubestore.${other}.orders$files`), own)).toMatch(/isn't this model's/);
+    // A view in its own schema reads what its query reads.
+    expect(cubeStoreScanRefusal(`SubqueryAlias: cubestore.${own.schema}.v\n  ${tableScan(`cubestore.${other}.orders`)}`, own)).not.toBeNull();
+    // Another catalog's table, even one whose namespace has the model's name.
+    expect(cubeStoreScanRefusal(tableScan(`lake.${own.schema}.orders`), own)).toMatch(/isn't this model's/);
+    expect(cubeStoreScanRefusal(tableScan(`cubestore.${own.schema}x.t`), own)).not.toBeNull();
+    // A step that reads, but names no table as these do.
+    expect(cubeStoreScanRefusal(`Projection: a\n  IcebergScan lake.s.t`, own)).toMatch(/can't tell the table of \(IcebergScan\)/);
+    expect(cubeStoreScanRefusal(`TableScan: \n`, own)).not.toBeNull();
+    expect(cubeStoreScanRefusal(tableScan('information_schema.tables'), { ...own, catalog: false })).toMatch(/XCUBE_CUBESTORE_CATALOG=own/);
+  });
+
+  test('a join, as a plan that reads an Iceberg table writes it, runs on the router', () => {
+    for (const join of ['Inner Join: a.id = b.id', 'LeftSemi Join: a.id = b.id', 'Cross Join:']) {
+      expect(joinsOnRouter(`Projection: a\n  ${join}\n    ${tableScan('s.a')}\n    ${tableScan('s.b')}`)).toBe(true);
+    }
+    expect(joinsOnRouter(`ClusterSend, indices: [[1]]\n  Join on: [a.n = b.n]\n    Scan s.a\n    Scan s.b`)).toBe(false);
   });
 });
 

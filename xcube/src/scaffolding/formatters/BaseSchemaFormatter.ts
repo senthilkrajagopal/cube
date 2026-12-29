@@ -1,4 +1,4 @@
-// Vendored from @cubejs-backend/schema-compiler 1.8.40 (src/scaffolding),
+// Vendored from @cubejs-backend/schema-compiler 1.8.49 (src/scaffolding),
 // Copyright Cube Dev, Inc., Apache-2.0, and changed: see ../../NOTICE.
 import inflection from 'inflection';
 import { CubeMembers, SchemaContext } from '../ScaffoldingTemplate';
@@ -158,6 +158,14 @@ export abstract class BaseSchemaFormatter {
     return this.driver.quoteIdentifier(name);
   }
 
+  /**
+   * Drivers whose tables are in several catalogs return schemas as `catalog.schema`, and know how to split them.
+   */
+  protected escapeSchemaName(name: string) {
+    const parts: string[] = this.driver?.schemaNameParts?.(name) ?? [name];
+    return parts.map(part => this.escapeName(part)).join('.');
+  }
+
   protected eligibleIdentifier(name: string) {
     return !!name.match(/^[a-z_][a-z0-9_]*$/);
   }
@@ -176,7 +184,7 @@ export abstract class BaseSchemaFormatter {
       ?.dimensions.get(column) ?? this.memberName({ title: column });
 
     let table = `${
-      tableSchema.schema?.length ? `${this.escapeName(tableSchema.schema)}.` : ''
+      tableSchema.schema?.length ? `${this.escapeSchemaName(tableSchema.schema)}.` : ''
     }${this.escapeName(tableSchema.table)}`;
 
     if (this.options.catalog) {

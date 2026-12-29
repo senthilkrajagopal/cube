@@ -966,6 +966,32 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
       expect(answer.body.rows).toBeUndefined();
       expect(answer.body.columns).toBeUndefined();
     }
+    // Iceberg tables (Cube Store 1.8.49): a plan that reads one is written another way, its Cube Store
+    // tables too, so another model's rollup beside one is refused as it is alone.
+    await cubeStoreQuery(`CREATE EXTERNAL TABLE ${cs}.ice (a INT)`);
+    await cubeStoreQuery(`CREATE EXTERNAL TABLE sqlr_other_${suffix}.ice (a INT)`);
+    try {
+      await cubeStoreQuery(`INSERT INTO ${cs}.ice VALUES (7)`);
+      await cubeStoreQuery(`INSERT INTO sqlr_other_${suffix}.ice VALUES (42)`);
+      for (const beyond of [
+        `SELECT a FROM ${cs}.ice UNION ALL SELECT a FROM sqlr_other_${suffix}.secret`,
+        `SELECT i.a FROM ${cs}.ice i WHERE i.a IN (SELECT a FROM sqlr_other_${suffix}.secret)`,
+        `SELECT a FROM sqlr_other_${suffix}.ice`,
+        `SELECT a FROM cubestore.sqlr_other_${suffix}.ice`,
+        `SELECT * FROM sqlr_other_${suffix}."ice$snapshots"`,
+        `EXPLAIN SELECT a FROM sqlr_other_${suffix}.ice`,
+      ]) {
+        const answer = await cubeStoreRun(beyond).expect(403);
+        expect([beyond, answer.body]).toMatchObject([beyond, { code: 'outside_model', reason: 'cubestore_outside_model' }]);
+        expect(answer.body.rows).toBeUndefined();
+      }
+      // Its own Iceberg tables, by either name.
+      expect((await cubeStoreRun(`SELECT a FROM ${cs}.ice`).expect(200)).body.rows).toEqual([['7']]);
+      expect((await cubeStoreRun(`SELECT a FROM cubestore.${cs}.ice`).expect(200)).body.rows).toEqual([['7']]);
+    } finally {
+      await cubeStoreQuery(`DROP TABLE ${cs}.ice`).catch(() => undefined);
+      await cubeStoreQuery(`DROP TABLE sqlr_other_${suffix}.ice`).catch(() => undefined);
+    }
     // Its own, and (by default, XCUBE_CUBESTORE_CATALOG=all) the catalog.
     expect((await cubeStoreRun(`SELECT a FROM ${cs}.t ORDER BY a LIMIT 1`).expect(200)).body.rows).toEqual([['1']]);
     await cubeStoreRun('SELECT table_name FROM information_schema.tables').expect(200);
@@ -998,7 +1024,9 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
 
   (CUBESTORE && CUBESTORE_TIMEOUT <= 30 ? test : test.skip)('Cube Store runs a stopped query on: stopping until it ends, as both instances see', async () => {
     await cubeStoreQuery(`CREATE TABLE ${cs}.big (a int)`);
-    await cubeStoreQuery(`INSERT INTO ${cs}.big (a) VALUES ${Array.from({ length: 2000 }, (_x, i) => `(${i})`).join(', ')}`);
+    await cubeStoreQuery(`INSERT INTO ${cs}.big (a) VALUES ${Array.from({ length: 4000 }, (_x, i) => `(${i})`).join(', ')}`);
+    // 4000 rows: Cube Store 1.8.49 counts 2000 three ways in about 6 s, inside the timeout this needs it to
+    // outlast; a fourth way runs its select worker out of memory instead.
     const slow = `SELECT count(*) AS n FROM ${cs}.big a CROSS JOIN ${cs}.big b CROSS JOIN ${cs}.big c WHERE a.a + b.a + c.a = 7`;
     const state = async (runId: string, at: http.Server = server) => (await admin('get', `/sql/runs/${runId}`, undefined, at).expect(200)).body;
     const untilEnded = async (runId: string) => {
