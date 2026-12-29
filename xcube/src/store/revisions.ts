@@ -267,6 +267,8 @@ export interface RevisionStore {
     security: boolean;
   }>;
   permissions(model: string): Promise<StoredPermissions | null>;
+  /** One row's mark of a model's permissions and folder tree, which any change to them moves; `null` for no model. */
+  permissionsMark(model: string): Promise<string | null>;
   versions(): Promise<ModelVersions[]>;
   putKeys(model: string, set: StoredKeySet, options?: { exclusive?: boolean }): Promise<PutKeysResult>;
   keys(model: string): Promise<StoredKeySet | null>;
@@ -550,6 +552,19 @@ export class PgRevisionStore implements RevisionStore {
     const version = versionOf(bumped.permissions_version);
     await client.query('SELECT pg_notify($1, $2)', [channelOf(s), JSON.stringify({ model, permissions: version })]);
     return version;
+  }
+
+  /**
+   * What a model's folder tree and permissions are at, in one row: its
+   * security, permissions version and hash (`touchPermissions`), which any
+   * change to a folder, its parent or its groups moves. `null` for no model.
+   */
+  public async permissionsMark(model: string): Promise<string | null> {
+    const { rows: [row] } = await this.pool.query(
+      `SELECT security, permissions_version, permissions_hash FROM ${this.s}.models WHERE id = $1`,
+      [model]
+    );
+    return row ? JSON.stringify([row.security, String(row.permissions_version), row.permissions_hash]) : null;
   }
 
   public async permissions(model: string): Promise<StoredPermissions | null> {

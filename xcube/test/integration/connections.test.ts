@@ -23,7 +23,9 @@ import {
 import type { SnapshotFile } from '../../src/model/snapshot';
 import type { Probe } from '../../src/model/validate';
 import type { Priority } from '../../src/runtime/lane';
-import { connectionsStamp, folderTreeHash, type ModelHead, type StoredModule } from '../../src/store/revisions';
+import {
+  connectionsStamp, folderTreeHash, PgRevisionStore, type ModelHead, type StoredModule,
+} from '../../src/store/revisions';
 
 const DATABASE_URL = process.env.XCUBE_TEST_DATABASE_URL;
 const describeWithDatabase = DATABASE_URL ? describe : describe.skip;
@@ -581,6 +583,58 @@ describeWithDatabase('connections: data sources served from sealed credentials',
     expect(answer.body.data[0]['new_sales.total']).toBe('42');
     // An unknown model has no tree.
     expect((await request(server).get('/cubejs-api/v1/semantic/models/nobody/folders').set('Authorization', `Bearer ${ADMIN_TOKEN}`).expect(404)).body.code).toBe('unknown_model');
+  });
+
+  test('the folder tree is read again only when it changed: a client reading it on a timer costs one row (R992)', async () => {
+    const at = (method: 'put' | 'get', route: string, body?: object) => {
+      const req = request(server)[method](`/cubejs-api/v1/semantic/models/treecache${route}`).set('Authorization', `Bearer ${ADMIN_TOKEN}`);
+      return body ? req.send(body) : req;
+    };
+    const root = { id: 'froot', parentId: null, allowedGroups: ['g1', 'g2'] };
+    await at('put', '/folders', { folders: [root, { id: 'fa', parentId: 'froot', allowedGroups: ['g1'] }] }).expect(200);
+    const reads = jest.spyOn(PgRevisionStore.prototype, 'permissions');
+    const now = jest.spyOn(Date, 'now');
+    try {
+      const first = (await at('get', '/folders').expect(200)).body;
+      expect(first.folders.map((f: any) => [f.id, f.parentId, f.allowedGroups])).toEqual([['fa', 'froot', ['g1']], ['froot', null, ['g1', 'g2']]]);
+      const counted = reads.mock.calls.length;
+      // Unchanged: answered the same, the tree not read.
+      for (let i = 0; i < 3; i++) {
+        expect((await at('get', '/folders').expect(200)).body).toEqual(first);
+      }
+      expect(reads.mock.calls.length).toBe(counted);
+      // The same tree put again moves nothing: still not read.
+      await at('put', '/folders', { folders: [root, { id: 'fa', parentId: 'froot', allowedGroups: ['g1'] }] }).expect(200);
+      const afterSame = reads.mock.calls.length;
+      expect((await at('get', '/folders').expect(200)).body).toEqual(first);
+      expect(reads.mock.calls.length).toBe(afterSame);
+      // A group changed: the next read answers it.
+      await at('put', '/folders', { folders: [root, { id: 'fa', parentId: 'froot', allowedGroups: ['g2'] }] }).expect(200);
+      const changed = (await at('get', '/folders').expect(200)).body;
+      expect(changed.folders.find((f: any) => f.id === 'fa').allowedGroups).toEqual(['g2']);
+      expect(changed.permissionsVersion).toBeGreaterThan(first.permissionsVersion);
+      // A folder moved, its groups the same: answered too.
+      await at('put', '/folders', {
+        folders: [root, { id: 'fa', parentId: 'froot', allowedGroups: ['g2'] }, { id: 'fb', parentId: 'fa', allowedGroups: ['g2'] }],
+      }).expect(200);
+      await at('put', '/folders', {
+        folders: [root, { id: 'fa', parentId: 'froot', allowedGroups: ['g2'] }, { id: 'fb', parentId: 'froot', allowedGroups: ['g2'] }],
+      }).expect(200);
+      const moved = (await at('get', '/folders').expect(200)).body;
+      expect(moved.folders.find((f: any) => f.id === 'fb').parentId).toBe('froot');
+      expect(moved.hash).toBe(folderTreeHash([{ id: 'fa', parentId: 'froot' }, { id: 'fb', parentId: 'froot' }, { id: 'froot', parentId: null }]));
+      // Read again after 10 minutes at the latest, though nothing moved.
+      const settled = reads.mock.calls.length;
+      await at('get', '/folders').expect(200);
+      expect(reads.mock.calls.length).toBe(settled);
+      const later = Date.now() + 10 * 60 * 1000 + 1;
+      now.mockReturnValue(later);
+      expect((await at('get', '/folders').expect(200)).body).toEqual(moved);
+      expect(reads.mock.calls.length).toBe(settled + 1);
+    } finally {
+      reads.mockRestore();
+      now.mockRestore();
+    }
   });
 
   describe('an overlay\'s own data sources (AC-280)', () => {

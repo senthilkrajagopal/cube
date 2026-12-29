@@ -1621,6 +1621,11 @@ The folder tree as xcube holds it, for a client that may have missed a change:
   alike.
 - `hash` is what `PUT …/folders` answers for the same tree.
 - `404 unknown_model` for a model xcube doesn't hold.
+- **Read on a timer, it costs one row.** Each instance keeps the folders and
+  their groups it last read, and reads them again only when the model's
+  permissions version or hash moved (any change to a folder, its parent or
+  its groups moves them, on whichever instance it was put), or at least every
+  10 minutes. Item and data source counts are read as before.
 
 **Catching up.** A client whose tree lost a folder that xcube's still holds
 things in (it was deleted while xcube missed it) catches up in this order.

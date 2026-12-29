@@ -73,6 +73,7 @@ import {
   type RevisionStore,
   type StoredModule,
   type StoredOverlay,
+  type StoredPermissions,
 } from '../store/revisions';
 import { COMMONS, groupModules } from '../modules/graph';
 import { admits, type Permissions } from '../security/gate';
@@ -435,6 +436,9 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** How long modules a publish compiled wait for its revision to be activated here before they may be retired. */
 const PRECOMPILED_TTL_MS = 30 * 60 * 1000;
+
+/** The longest a folder tree is answered from memory without a read, its mark unmoved (`storedTree`). */
+const FOLDER_TREE_MAX_AGE_MS = 10 * 60 * 1000;
 
 function forbidden(message: string): CubejsHandlerError {
   return new CubejsHandlerError(403, 'Forbidden', message);
@@ -4040,6 +4044,9 @@ export class XcubeRuntime {
 
   protected readonly itemsCache = new Map<string, PublishedItem[]>();
 
+  /** Each model's folder tree as last read, by its permissions mark (`storedTree`). */
+  protected readonly treeCache = new Map<string, { mark: string; at: number; permissions: StoredPermissions; folders: Folder[] }>();
+
   /** A revision's items, kept for the last few revisions read. */
   protected async itemsAt(head: ModelHead): Promise<PublishedItem[]> {
     if (head.mode !== 'items') {
@@ -4099,11 +4106,11 @@ export class XcubeRuntime {
    */
   public async folderTree(model: string) {
     const store = this.requireStore();
-    const permissions = await store.permissions(model);
-    if (!permissions) {
+    const tree = await this.storedTree(model);
+    if (!tree) {
       return null;
     }
-    const folders = await store.folders(model);
+    const { permissions, folders } = tree;
     const head = await store.head(model);
     const items = head?.mode === 'items' ? await this.itemsAt(head) : [];
     const connections = await store.connections(model);
@@ -4123,6 +4130,40 @@ export class XcubeRuntime {
         dataSources: count(connections, f.id),
       })),
     };
+  }
+
+  /**
+   * A model's folders and their groups, read again only when its permissions
+   * mark (`permissionsMark`: one row) moved, or at least every
+   * `FOLDER_TREE_MAX_AGE_MS`: a client that reads the tree on a timer
+   * (wechart's reconcile) costs one row while nothing changes, not the whole
+   * tree. The mark is read before the tree, so a tree cached is never older
+   * than its mark.
+   */
+  protected async storedTree(model: string): Promise<{ permissions: StoredPermissions; folders: Folder[] } | null> {
+    const store = this.requireStore();
+    const mark = await store.permissionsMark(model);
+    const cached = this.treeCache.get(model);
+    if (mark === null) {
+      this.treeCache.delete(model);
+      return null;
+    }
+    if (cached && cached.mark === mark && Date.now() - cached.at < FOLDER_TREE_MAX_AGE_MS) {
+      return cached;
+    }
+    const permissions = await store.permissions(model);
+    if (!permissions) {
+      this.treeCache.delete(model);
+      return null;
+    }
+    const folders = await store.folders(model);
+    const read = { mark, at: Date.now(), permissions, folders };
+    this.treeCache.delete(model);
+    this.treeCache.set(model, read);
+    while (this.treeCache.size > Math.max(1, this.settings.maxModels)) {
+      this.treeCache.delete(this.treeCache.keys().next().value!);
+    }
+    return read;
   }
 
   public async putFolders(model: string, folders: Folder[], security?: boolean) {

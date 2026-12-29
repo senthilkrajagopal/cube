@@ -71,6 +71,10 @@ class MemoryStore implements RevisionStore {
     return null;
   }
 
+  public async permissionsMark() {
+    return null;
+  }
+
   public async versions() {
     return [];
   }
