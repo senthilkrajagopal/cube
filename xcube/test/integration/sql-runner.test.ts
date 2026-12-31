@@ -1235,6 +1235,27 @@ describeWithDatabase('the SQL runner: read-only SQL on a model\'s data sources a
       expect((await run('default', { sql: 'SELECT {{t}}', parameters: { 'not-a-name': parameters.t } }).expect(400)).body.code).toBe('bad_request');
     });
 
+    test('PostgreSQL: a Text value compared reads as the literal Spotfire writes, a date against a date (D55); ::text elsewhere', async () => {
+      const runs = `(VALUES ('a', TIMESTAMP '2023-05-01 10:00'), ('b', TIMESTAMP '2026-12-29 23:00'), ('c', TIMESTAMP '2026-12-30 12:29:09'),
+        ('d', TIMESTAMP '2026-12-31 08:00')) AS p1(name, "run_start_timestamp")`;
+      const rows = async (statement: string, given: Record<string, unknown>) => {
+        const res = await run('default', { sql: statement, parameters: given });
+        expect({ status: res.status, error: res.body.error }).toEqual({ status: 200, error: undefined });
+        return res.body.rows;
+      };
+      const startdatetime = { type: 'text', value: '12/30/2026 12:29:06 AM' };
+      // As ::text, PostgreSQL refused date >= text, and Redshift compared them as strings: every run since 2023 passed.
+      expect(await rows(`SELECT name FROM ${runs} WHERE date(p1."run_start_timestamp") >= {{startdatetime}} ORDER BY name`, { startdatetime }))
+        .toEqual([['c'], ['d']]);
+      expect(await rows(`SELECT name FROM ${runs} WHERE p1.run_start_timestamp BETWEEN {{startdatetime}} AND {{end}} ORDER BY name`, {
+        startdatetime, end: { type: 'text', value: '12/31/2026' },
+      })).toEqual([['c']]);
+      // Text against text as before; and where nothing types it, text.
+      const who = { type: 'text', value: 'c' };
+      expect(await rows(`SELECT name, {{who}} AS v, upper({{who}}) FROM ${runs} WHERE ({{who}} IS NULL OR name = {{who}}) AND name IN ({{who}}, 'd')`, { who }))
+        .toEqual([['c', 'c', 'C']]);
+    });
+
     (MYSQL ? test : test.skip)('MySQL, through a prepared statement, its rows still streamed as arrays', async () => {
       const body = await bound('mysql', `SELECT {{t}} AS v, {{n}} + 1 AS n, {{d}} AS d, {{b}} AS b,
         (SELECT count(*) FROM (SELECT 'a' AS name UNION ALL SELECT 'b') AS v WHERE name = {{t}}) AS hits`);

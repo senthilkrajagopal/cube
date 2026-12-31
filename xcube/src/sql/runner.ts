@@ -385,7 +385,7 @@ async function pgSession(driver: any, dialect: 'postgres' | 'redshift', caps: Sq
   }
   const session: SqlSession = {
     async run(sql, rows, binds = []) {
-      // `$n` is the n-th: each typed in the SQL (`$1::numeric`), its value text or a boolean.
+      // `$n` is the n-th: typed in the SQL (`$1::numeric`), but a Text one compared, untyped; its value text or a boolean.
       const values = binds.map((b) => b.value);
       const cursor = client.query(new Cursor(sql, values, { rowMode: 'array', types: { getTypeParser: driver.getTypeParser } }));
       const columnsOf = (result: any) => {

@@ -271,7 +271,7 @@ describe('a run with parameters', () => {
     // The check reads the SQL as it would run: a write is still refused, whatever the parameters.
     await expect(runs().run('m', { ...target('postgres'), build }, {
       runId: 'r3', sql: 'DELETE FROM t WHERE a = {{a}}', parameters: { a: text('x') }, ...caps,
-    })).rejects.toMatchObject({ code: 'not_read_only', redactedSql: 'DELETE FROM t WHERE a =  $1::text' });
+    })).rejects.toMatchObject({ code: 'not_read_only', redactedSql: 'DELETE FROM t WHERE a =  $1' });
     expect(build).not.toHaveBeenCalled();
   });
 
@@ -299,7 +299,7 @@ describe('list parameters (an export\'s statement): one placeholder per item, wh
   test('each item a placeholder of its own, typed, reused where the list recurs; positional dialects bind each place', () => {
     const sql = 'SELECT * FROM t WHERE region = {{r}} AND id IN ({{ids}}) OR alt IN ( {{ids}} )';
     const pg = bindParameters(sql, 'postgres', { r: text('east'), ids: list('number', ['1', '2.5', '3']) }, { lists: true });
-    expect(pg.sql).toBe('SELECT * FROM t WHERE region =  $1::text  AND id IN ( $2::numeric , $3::numeric , $4::numeric ) OR alt IN (  $2::numeric , $3::numeric , $4::numeric  )');
+    expect(pg.sql).toBe('SELECT * FROM t WHERE region =  $1  AND id IN ( $2::numeric , $3::numeric , $4::numeric ) OR alt IN (  $2::numeric , $3::numeric , $4::numeric  )');
     expect(pg.binds.map((b) => b.value)).toEqual(['east', '1', '2.5', '3']);
     const my = bindParameters(sql, 'mysql', { r: text('east'), ids: list('text', ['a', 'b']) }, { lists: true });
     expect(my.sql).toBe('SELECT * FROM t WHERE region =  ?  AND id IN ( ? , ? ) OR alt IN (  ? , ?  )');
@@ -445,5 +445,37 @@ describe('a SQL run takes lists too (R12)', () => {
   test('a list on /sql binds one value per item', () => {
     const bound = bindParameters('SELECT * FROM t WHERE id IN ({{ids}})', 'postgres', { ids: { type: 'number', value: ['1', '2'] } }, { lists: true });
     expect(bound.binds.map((b) => b.value)).toEqual(['1', '2']);
+  });
+});
+
+describe('a Text value compared, on PostgreSQL and Redshift, binds untyped (D55): read as the literal Spotfire writes', () => {
+  const pg = (sql: string, parameters: Record<string, SqlParameter>, dialect: 'postgres' | 'redshift' = 'postgres') => bindParameters(sql, dialect, parameters, { lists: true });
+
+  test('beside a comparison, in BETWEEN … AND, in an IN list: untyped, a placeholder of its own each time', () => {
+    for (const dialect of ['postgres', 'redshift'] as const) {
+      const d55 = pg('SELECT * FROM runs p1 WHERE date(p1."run_start_timestamp") >= {{startdatetime}}', { startdatetime: text('12/30/2026 12:29:06 AM') }, dialect);
+      expect(d55.sql).toBe('SELECT * FROM runs p1 WHERE date(p1."run_start_timestamp") >=  $1 ');
+      expect(d55.binds).toEqual([{ id: '1', type: 'text', value: '12/30/2026 12:29:06 AM' }]);
+    }
+    expect(pg('SELECT 1 WHERE {{a}}<>x AND y!={{a}} AND z<{{a}} AND {{a}}>=w', { a: text('v') }).sql)
+      .toBe('SELECT 1 WHERE  $1 <>x AND y!= $2  AND z< $3  AND  $4 >=w');
+    expect(pg('SELECT 1 WHERE d NOT BETWEEN {{a}} AND {{b}}', { a: text('1/1/2026'), b: text('1/2/2026') }).sql)
+      .toBe('SELECT 1 WHERE d NOT BETWEEN  $1  AND  $2 ');
+    expect(pg("SELECT 1 WHERE d IN ({{a}}, 'x', {{b}})", { a: text('1/1/2026'), b: text('1/2/2026') }).sql)
+      .toBe("SELECT 1 WHERE d IN ( $1 , 'x',  $2 )");
+    expect(pg('SELECT 1 WHERE d IN ({{a}})', { a: { type: 'text', value: ['p', 'q'] } }).sql).toBe('SELECT 1 WHERE d IN ( $1 , $2 )');
+  });
+
+  test('elsewhere, and where an operator only ends in one, ::text as before, reused where it recurs', () => {
+    const bound = pg('SELECT {{a}} AS v, upper({{a}}), j->>{{a}}, {{a}} || x, {{a}}::date WHERE ({{a}} IS NULL OR name = {{a}})', { a: text('v') });
+    expect(bound.sql).toBe('SELECT  $1::text  AS v, upper( $1::text ), j->> $1::text ,  $1::text  || x,  $1::text ::date WHERE ( $1::text  IS NULL OR name =  $2 )');
+    expect(bound.binds.map((b) => b.value)).toEqual(['v', 'v']);
+  });
+
+  test('Number, Date and Boolean values stay typed when compared; other dialects are as they were', () => {
+    expect(pg('SELECT 1 WHERE n = {{n}} AND d >= {{d}}', { n: { type: 'number', value: '1' }, d: { type: 'date', value: '2026-12-30' } }).sql)
+      .toBe('SELECT 1 WHERE n =  $1::numeric  AND d >=  $2::date ');
+    expect(bindParameters('SELECT 1 WHERE d >= {{a}}', 'db2', { a: text('x') }).sql).toBe('SELECT 1 WHERE d >=  CAST(? AS VARCHAR(32672)) ');
+    expect(bindParameters('SELECT 1 WHERE d >= {{a}}', 'duckdb', { a: text('x') }).sql).toBe('SELECT 1 WHERE d >=  $1 ');
   });
 });

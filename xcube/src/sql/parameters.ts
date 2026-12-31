@@ -3,7 +3,8 @@
  * parameter `{{name}}` in its code; xcube finds them with the dialect's own
  * lexer (`placeholdersOf`), so that what its check reads is what runs, and
  * writes in their place placeholders of its own (`$1`, `?`, `@p1`, `:p1`, `{p1:String}`),
- * typed, each between spaces. The values go to the driver as binds, never into
+ * typed (but a Text one compared, on PostgreSQL and Redshift: `compared`),
+ * each between spaces. The values go to the driver as binds, never into
  * the statement's text, and are never logged.
  */
 import { hiveLiteral } from '../connections/hive';
@@ -179,11 +180,18 @@ function oracleNumberFormat(value: string): string {
   return `${'9'.repeat(Math.max(1, m[1].length))}${m[2] ? `D${'9'.repeat(m[2].length)}` : ''}`;
 }
 
-/** A dialect's placeholder for the value of `{{name}}`, typed where the dialect takes the type from the SQL. */
-function placeholder(dialect: SqlDialect, slot: string, parameter: { type: ParameterType; value: string | boolean }): string {
+/**
+ * A dialect's placeholder for the value of `{{name}}`, typed where the dialect
+ * takes the type from the SQL. With `untyped`, a Text one on PostgreSQL and
+ * Redshift is left untyped (`compared`, below).
+ */
+function placeholder(dialect: SqlDialect, slot: string, parameter: { type: ParameterType; value: string | boolean }, untyped = false): string {
   const { type, value } = parameter;
   const scale = scaleOf(value);
   if (dialect === 'postgres' || dialect === 'redshift') {
+    if (untyped && type === 'text') {
+      return slot;
+    }
     return `${slot}::${{
       text: 'text', number: 'numeric', date: 'date', datetime: 'timestamp', boolean: 'boolean',
     }[type]}`;
@@ -318,6 +326,38 @@ function typedLiteral(dialect: SqlDialect, type: ParameterType, value: string | 
   }
 }
 
+/** The operators a Text value compared stands beside. */
+const COMPARISONS = new Set(['=', '<>', '!=', '<', '>', '<=', '>=']);
+
+/** The characters PostgreSQL's operators are written in. */
+const OPERATOR_END = /[-+*/<>=~!@#%^&|`?]+$/;
+const OPERATOR_START = /^[-+*/<>=~!@#%^&|`?]+/;
+
+/** A placeholder, a string or a word: what may stand before a comma in an IN list, or between BETWEEN and AND. */
+const OPERAND = String.raw`(?:\{\{[^}]*\}\}|'(?:[^']|'')*'|[-\w.:]+)`;
+const IN_LIST = new RegExp(String.raw`\bIN\s*\((?:\s*${OPERAND}\s*,)*\s*$`, 'i');
+const BETWEEN = new RegExp(String.raw`\bBETWEEN(?:\s+SYMMETRIC)?(?:\s+${OPERAND}\s+AND)?$`, 'i');
+
+/**
+ * Whether `{{name}}` at `start` to `end` is compared: beside a comparison
+ * operator, between BETWEEN and AND, or in an IN list. There a Text value is
+ * bound untyped on PostgreSQL and Redshift, so the database reads it as it
+ * reads the literal Spotfire writes in its place: as the type of what it is
+ * compared with (a date against a date column, D55), text against text.
+ * Elsewhere (`{{t}} IS NULL`, a function's argument, a column of its own) it
+ * stays `::text`: the type of an untyped one there is the database's guess,
+ * or none.
+ */
+function compared(sql: string, start: number, end: number): boolean {
+  const before = sql.slice(Math.max(0, start - 1024), start).trimEnd();
+  const after = sql.slice(end, end + 256).trimStart();
+  const op = OPERATOR_END.exec(before)?.[0] ?? OPERATOR_START.exec(after)?.[0];
+  if (op !== undefined) {
+    return COMPARISONS.has(op);
+  }
+  return IN_LIST.test(before) || BETWEEN.test(before);
+}
+
 /** Whether only blanks stand between `at` and the nearest `(` before it, and the nearest `)` after `end`. */
 function inParentheses(sql: string, start: number, end: number): boolean {
   return /\(\s*$/.test(sql.slice(Math.max(0, start - 256), start)) && /^\s*\)/.test(sql.slice(end, end + 256));
@@ -401,7 +441,7 @@ export function bindParameters(
   const written = new Map<string, string>();
   let slots = 0;
   /** One value's placeholder: a new one on a positional dialect, else the next number or name; or its literal. */
-  const bind = (given: string | boolean, type: ParameterType): string => {
+  const bind = (given: string | boolean, type: ParameterType, untyped = false): string => {
     // ClickHouse reads a DateTime64 with a space between day and time; the others take the ISO `T`.
     let value = given;
     if (type === 'datetime') {
@@ -425,15 +465,20 @@ export function bindParameters(
     const n = slots;
     const slot = { postgres: `$${n}`, redshift: `$${n}`, duckdb: `$${n}`, bigquery: `@p${n}`, mssql: `@p${n}`, oracle: `:p${n}`, clickhouse: `p${n}` }[dialect as string]!;
     binds.push({ id: dialect === 'postgres' || dialect === 'redshift' || dialect === 'duckdb' ? String(n) : `p${n}`, type, value });
-    return placeholder(dialect, slot, { type, value });
+    return placeholder(dialect, slot, { type, value }, untyped);
   };
-  const placeholdersFor = (name: string): string => {
-    let text = POSITIONAL.has(dialect) ? undefined : written.get(name);
+  const placeholdersFor = (name: string, start: number, end: number): string => {
+    const { type, value } = parameters[name];
+    // A Text value compared, untyped, gets a placeholder of its own each time:
+    // the database types each from where it stands, and one place's type isn't another's.
+    const untyped = type === 'text' && (dialect === 'postgres' || dialect === 'redshift') && compared(sql, start, end);
+    let text = POSITIONAL.has(dialect) || untyped ? undefined : written.get(name);
     if (text === undefined) {
-      const { type, value } = parameters[name];
       // A list's items, comma separated, each a placeholder of its own.
-      text = (Array.isArray(value) ? value : [value]).map((item) => bind(item, type)).join(' , ');
-      written.set(name, text);
+      text = (Array.isArray(value) ? value : [value]).map((item) => bind(item, type, untyped)).join(' , ');
+      if (!untyped) {
+        written.set(name, text);
+      }
     }
     return text;
   };
@@ -441,7 +486,7 @@ export function bindParameters(
   let at = 0;
   for (const p of found) {
     // Spaces around it: `x{{a}}` never becomes `x$1`, nor `{{a}}0` `$10`.
-    out += `${sql.slice(at, p.start)} ${placeholdersFor(p.name)} `;
+    out += `${sql.slice(at, p.start)} ${placeholdersFor(p.name, p.start, p.end)} `;
     at = p.end;
   }
   const count = LITERAL_DIALECTS.has(dialect)
